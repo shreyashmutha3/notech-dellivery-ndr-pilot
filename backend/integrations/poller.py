@@ -27,10 +27,12 @@ class NDRPoller:
         self.pages_fetched = 0
         self._task: asyncio.Task[None] | None = None
 
-    async def poll_once(self, *, page_size: int | None = None) -> dict[str, Any]:
+    async def poll_once(self, *, page_size: int | None = None, status: str = "open") -> dict[str, Any]:
         size = page_size or self.page_size
-        page_data = await self.tms_client.fetch_ndr_page(page=self.current_page, page_size=size)
-        raw_items = page_data.get("items", [])
+        page_data = await self.tms_client.fetch_ndr_page(page=self.current_page, page_size=size, status=status)
+        raw_items = page_data.get("items")
+        if raw_items is None:
+            raw_items = page_data.get("events") or page_data.get("data") or []
         ingested = 0
         deduped = 0
         quarantined = 0
@@ -45,16 +47,21 @@ class NDRPoller:
                 deduped += 1
 
         self.pages_fetched += 1
-        if page_data.get("has_more"):
-            self.current_page += 1
+        # Live sandbox uses next_page (null at end); mock also exposes next_page
+        if "next_page" in page_data:
+            next_page = page_data.get("next_page")
+            has_more = next_page is not None
+            self.current_page = int(next_page) if has_more else 1
         else:
-            self.current_page = 1
+            has_more = bool(page_data.get("has_more"))
+            self.current_page = self.current_page + 1 if has_more else 1
         return {
             "page_fetched": self.pages_fetched,
             "ingested": ingested,
             "deduped": deduped,
             "quarantined": quarantined,
-            "has_more": bool(page_data.get("has_more")),
+            "has_more": has_more,
+            "next_page": self.current_page if has_more else None,
         }
 
     async def _loop(self) -> None:

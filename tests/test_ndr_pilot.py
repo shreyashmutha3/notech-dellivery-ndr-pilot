@@ -467,11 +467,11 @@ def test_pincode_scrubbing_awb_dedup_read_retries_and_finance_flag() -> None:
             self.feed_attempts = 0
             self.pin_attempts = 0
 
-        async def fetch_ndr_page(self, page: int, page_size: int = 50):
+        async def fetch_ndr_page(self, page: int, page_size: int = 50, *, status: str | None = "open", awb: str | None = None):
             self.feed_attempts += 1
             if self.feed_attempts == 1:
                 raise ConnectionError("transient read error")
-            return await super().fetch_ndr_page(page, page_size)
+            return await super().fetch_ndr_page(page, page_size, status=status, awb=awb)
 
         async def check_pincode(self, pincode: str):
             self.pin_attempts += 1

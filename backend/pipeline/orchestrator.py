@@ -103,7 +103,14 @@ class NDROrchestrator:
         now = now_utc or datetime.now(timezone.utc)
         lock_snapshot = rec.lock_version
 
-        scrubbed_message = self.repo.vault.scrub_free_text(message)
+        scrubbed_message = self.repo.vault.scrub_free_text(
+            message,
+            redact_addresses=True,
+            redact_pincodes=True,
+        )
+        # Parse intent/guardrails using phone/email-scrubbed text in-memory only;
+        # stored transcript keeps addresses & 6-digit pincodes redacted!
+        working_message = self.repo.vault.scrub_free_text(message)
         rec.transcript.append({"role": "customer", "text": scrubbed_message, "ts_utc": now.isoformat()})
 
         if rec.opted_out:
@@ -133,7 +140,7 @@ class NDROrchestrator:
             else None
         )
         gr = evaluate_guardrails(
-            scrubbed_message,
+            working_message,
             pending_action=rec.pending_action,
             now_utc=now,
             unserviceable_pincodes=unserviceable,
@@ -158,7 +165,8 @@ class NDROrchestrator:
                 ndr_id=ndr_id,
                 attempt_no=rec.event.attempt_no,
                 mutation_type="opt_out",
-                payload={"customer_token": rec.event.customer_token},
+                payload={},  # Live sandbox POST /v1/shipments/{awb}/opt-out expects {}
+                awb=rec.event.awb,
                 lane=PriorityLane.P0_OPT_OUT_SLA,
             )
             self.repo.append_audit(
@@ -235,7 +243,7 @@ class NDROrchestrator:
                 },
             )
             if gr.decision == GuardrailDecision.REJECT_PINCODE:
-                intent = parse_customer_intent(scrubbed_message, reason_code=rec.event.reason_code)
+                intent = parse_customer_intent(working_message, reason_code=rec.event.reason_code)
                 if intent.get("action") == "address_update":
                     rec.pending_action = {
                         "action": "address_update",
@@ -254,7 +262,7 @@ class NDROrchestrator:
             }
 
         # 4. Explicit confirmation -> execute TMS mutation
-        if rec.pending_action and is_explicit_confirmation(scrubbed_message):
+        if rec.pending_action and is_explicit_confirmation(working_message):
             if not self.repo.state_machine.can_ai_write(ndr_id, lock_snapshot):
                 return {
                     "ndr_id": ndr_id,
@@ -264,20 +272,48 @@ class NDROrchestrator:
                     "tms_write": None,
                 }
             action = rec.pending_action["action"]
-            payload = dict(rec.pending_action)
-            if action == "address_update":
+            pending = dict(rec.pending_action)
+            audit_payload: dict[str, Any]
+            if action == "reattempt":
+                wire_payload = {
+                    "date": str(pending["target_date"]),
+                    "slot": str(pending["slot"]),
+                    "note": "Customer confirmed via NDR Rescue",
+                }
+                audit_payload = dict(wire_payload)
+            elif action == "address_update":
+                # Store real values in vault; rehydrate ONLY at the exact TMS wire boundary
                 addr_tok = self.repo.vault.store_updated_address(
-                    line1=str(payload["line1"]),
-                    landmark=str(payload["landmark"]),
-                    pincode=str(payload["pincode"]),
+                    line1=str(pending["line1"]),
+                    landmark=str(pending["landmark"]),
+                    pincode=str(pending["pincode"]),
                 )
-                payload = {"address_token": addr_tok, "pincode": str(payload["pincode"])}
+                real_addr = self.repo.vault.rehydrate_address(addr_tok)
+                wire_payload = {
+                    "line1": real_addr["line1"],
+                    "landmark": real_addr["landmark"],
+                    "city": rec.event.city,
+                    "pincode": real_addr["pincode"],
+                }
+                # Outbox/audit stores ONLY tokenized reference (never raw line1/landmark/pincode)
+                audit_payload = {"address_token": addr_tok, "city": rec.event.city}
+            elif action == "prepaid":
+                wire_payload = {"mode": "prepaid"}
+                audit_payload = dict(wire_payload)
+            elif action == "rto":
+                wire_payload = {"reason": "Customer refused / confirmed return via NDR Rescue"}
+                audit_payload = dict(wire_payload)
+            else:
+                wire_payload = pending
+                audit_payload = dict(pending)
 
             outbox = await self.tms_client.execute_mutation(
                 ndr_id=ndr_id,
                 attempt_no=rec.event.attempt_no,
                 mutation_type=action,
-                payload=payload,
+                payload=wire_payload,
+                audit_payload=audit_payload,
+                awb=rec.event.awb,
                 lane=PriorityLane.P1_ACTIVE_REPLY,
             )
             self.repo.append_audit(
@@ -298,7 +334,11 @@ class NDROrchestrator:
             rec.pending_action = None
             rec.resolution_action = action
             rec.resolved_at = now.isoformat()
-            rec.state = NDRState.RESOLVED if outbox.status in {"SUCCEEDED", "DEDUPED"} else NDRState.ESCALATED_DESK
+            rec.state = (
+                NDRState.RESOLVED
+                if outbox.status in {"SUCCEEDED", "DEDUPED", "VERIFIED_AFTER_READ"}
+                else NDRState.ESCALATED_DESK
+            )
             attempted_dt = datetime.fromisoformat(rec.event.attempted_at_utc.replace("Z", "+00:00"))
             res_sec = max(0.0, (now - attempted_dt).total_seconds())
             rescued = action in {"reattempt", "address_update", "prepaid"} and rec.state == NDRState.RESOLVED
@@ -326,7 +366,7 @@ class NDROrchestrator:
             }
 
         # 5. Parse proposal intent & enforce confirmation gate
-        intent = parse_customer_intent(scrubbed_message, reason_code=rec.event.reason_code)
+        intent = parse_customer_intent(working_message, reason_code=rec.event.reason_code)
         action = intent.get("action")
 
         if action == "pincode_correction" and rec.pending_action and rec.pending_action.get("action") == "address_update":
@@ -387,7 +427,13 @@ class NDROrchestrator:
             rec.pending_action = {"action": "reattempt", "target_date": target_date, "slot": slot}
             rec.state = NDRState.AWAITING_CONFIRMATION
             reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
-            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            rec.transcript.append(
+                {
+                    "role": "ai",
+                    "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                    "ts_utc": now.isoformat(),
+                }
+            )
             return {
                 "ndr_id": ndr_id,
                 "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,
@@ -431,7 +477,13 @@ class NDROrchestrator:
             }
             rec.state = NDRState.AWAITING_CONFIRMATION
             reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
-            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            rec.transcript.append(
+                {
+                    "role": "ai",
+                    "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                    "ts_utc": now.isoformat(),
+                }
+            )
             return {
                 "ndr_id": ndr_id,
                 "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,
@@ -445,7 +497,13 @@ class NDROrchestrator:
             rec.pending_action = {"action": action}
             rec.state = NDRState.AWAITING_CONFIRMATION
             reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
-            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            rec.transcript.append(
+                {
+                    "role": "ai",
+                    "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                    "ts_utc": now.isoformat(),
+                }
+            )
             return {
                 "ndr_id": ndr_id,
                 "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,

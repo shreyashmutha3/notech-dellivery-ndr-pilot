@@ -92,7 +92,10 @@ def run_smoke_checks(
     if not effective_key and provision_tenant:
         try:
             with httpx.Client(timeout=timeout) as client:
-                resp = client.post(f"{base}/v1/sandbox/tenants", json={})
+                resp = client.post(
+                    f"{base}/v1/sandbox/tenants",
+                    json={"name": os.getenv("SANDBOX_TENANT_NAME", "notech-dellivery-smoke")},
+                )
                 if 200 <= resp.status_code < 300:
                     body = resp.json()
                     cand = body.get("api_key") or body.get("key") or body.get("token") or ""

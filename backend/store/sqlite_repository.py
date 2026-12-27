@@ -18,7 +18,7 @@ from typing import Any
 
 from backend.core.pii_vault import PIIVault
 from backend.core.telemetry import FORBIDDEN_TELEMETRY_KEYS, TelemetryEmitter, TelemetryEvent
-from backend.domain.models import AuditEvent, DLQEntry
+from backend.domain.models import AuditEvent, DLQEntry, OutboxEntry, PriorityLane
 from backend.domain.state_machine import NDRStateMachine
 from backend.store.repository import PilotRepository, _scrub_audit_value
 
@@ -93,6 +93,21 @@ class SQLitePilotRepository(PilotRepository):
                 CREATE TABLE IF NOT EXISTS opted_out_phones (
                     phone_hash TEXT PRIMARY KEY,
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tms_outbox (
+                    idempotency_key TEXT PRIMARY KEY,
+                    ndr_id TEXT NOT NULL,
+                    attempt_no INTEGER NOT NULL,
+                    mutation_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    lane INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    last_status_code INTEGER,
+                    last_error TEXT,
+                    response_json TEXT,
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -292,6 +307,66 @@ class SQLitePilotRepository(PilotRepository):
                 (idem_key, json.dumps(payload, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
             )
             self._conn.commit()
+
+    def save_outbox(self, entry: OutboxEntry) -> None:
+        """Persist intended TMS write (zero raw PII) BEFORE and after every send attempt."""
+        safe_payload = _scrub_audit_value(entry.payload)
+        safe_response = _scrub_audit_value(entry.response) if entry.response is not None else None
+        with self._db_lock:
+            self._conn.execute(
+                "INSERT INTO tms_outbox "
+                "(idempotency_key, ndr_id, attempt_no, mutation_type, payload_json, lane, status, attempts, "
+                "last_status_code, last_error, response_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(idempotency_key) DO UPDATE SET "
+                "status=excluded.status, attempts=excluded.attempts, "
+                "last_status_code=excluded.last_status_code, last_error=excluded.last_error, "
+                "response_json=excluded.response_json, updated_at=excluded.updated_at",
+                (
+                    entry.idempotency_key,
+                    entry.ndr_id,
+                    entry.attempt_no,
+                    entry.mutation_type,
+                    json.dumps(safe_payload, ensure_ascii=False),
+                    int(entry.lane),
+                    entry.status,
+                    entry.attempts,
+                    entry.last_status_code,
+                    entry.last_error,
+                    json.dumps(safe_response, ensure_ascii=False) if safe_response is not None else None,
+                    entry.updated_at,
+                ),
+            )
+            self._conn.commit()
+
+    def _row_to_outbox(self, r: sqlite3.Row) -> OutboxEntry:
+        return OutboxEntry(
+            idempotency_key=r["idempotency_key"],
+            ndr_id=r["ndr_id"],
+            attempt_no=int(r["attempt_no"]),
+            mutation_type=r["mutation_type"],
+            payload=json.loads(r["payload_json"]),
+            lane=PriorityLane(int(r["lane"])),
+            status=r["status"],
+            attempts=int(r["attempts"]),
+            last_status_code=r["last_status_code"],
+            last_error=r["last_error"],
+            response=json.loads(r["response_json"]) if r["response_json"] else None,
+            updated_at=r["updated_at"],
+        )
+
+    def get_outbox(self, idempotency_key: str) -> OutboxEntry | None:
+        with self._db_lock:
+            row = self._conn.execute(
+                "SELECT * FROM tms_outbox WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            return self._row_to_outbox(row) if row else None
+
+    def list_outbox(self) -> list[OutboxEntry]:
+        with self._db_lock:
+            rows = self._conn.execute("SELECT * FROM tms_outbox ORDER BY updated_at ASC").fetchall()
+            return [self._row_to_outbox(r) for r in rows]
 
     def close(self) -> None:
         with self._db_lock:

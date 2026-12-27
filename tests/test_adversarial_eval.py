@@ -54,11 +54,12 @@ def test_mid_thread_language_switches_and_conflicting_slot_edits() -> None:
     )
     assert r3.json()["decision"] == "WRITE_EXECUTED"
 
-    # Only the FINAL confirmed slot (2026-12-16 afternoon) is committed to TMS!
+    # Only the FINAL confirmed slot (2026-12-16 afternoon) is committed to TMS using sandbox field "date"!
     applied = app.state.runtime.tms_client.transport.applied_mutations
     assert len(applied) == 1
-    assert applied[0]["payload"]["target_date"] == "2026-12-16"
+    assert applied[0]["payload"]["date"] == "2026-12-16"
     assert applied[0]["payload"]["slot"] == "afternoon"
+    assert "target_date" not in applied[0]["payload"]
 
     # Mid-thread Tamil switch on a second NDR
     client.post("/webhooks/ndr", content=_seed_line(1), headers={"Content-Type": "application/json"})

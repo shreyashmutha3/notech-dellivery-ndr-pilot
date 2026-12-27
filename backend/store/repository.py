@@ -12,10 +12,10 @@ from typing import Any
 
 from backend.core.pii_vault import PIIVault
 from backend.core.telemetry import TelemetryEmitter
-from backend.domain.models import AuditEvent, DLQEntry
+from backend.domain.models import AuditEvent, DLQEntry, OutboxEntry, PriorityLane
 from backend.domain.state_machine import NDRStateMachine
 
-FORBIDDEN_AUDIT_KEYS = frozenset({"phone", "mobile", "address", "line1", "raw_address", "email"})
+FORBIDDEN_AUDIT_KEYS = frozenset({"phone", "mobile", "address", "line1", "landmark", "raw_address", "email", "pincode"})
 
 
 def _scrub_audit_value(val: Any) -> Any:
@@ -39,6 +39,7 @@ class PilotRepository:
         self._audit_seq = 0
         self._timelines: dict[str, list[AuditEvent]] = {}
         self._reversal_keys: dict[str, dict[str, Any]] = {}
+        self._outbox_records: dict[str, OutboxEntry] = {}
         self.vault = PIIVault()
         self.state_machine = NDRStateMachine()
         self.telemetry = TelemetryEmitter()
@@ -99,3 +100,31 @@ class PilotRepository:
     def record_reversal(self, idem_key: str, payload: dict[str, Any]) -> None:
         with self._audit_lock:
             self._reversal_keys[idem_key] = dict(payload)
+
+    def save_outbox(self, entry: OutboxEntry) -> None:
+        """Persist intended write state (scrubbed of raw PII) BEFORE sending to TMS."""
+        safe_payload = _scrub_audit_value(entry.payload)
+        safe_entry = OutboxEntry(
+            idempotency_key=entry.idempotency_key,
+            ndr_id=entry.ndr_id,
+            attempt_no=entry.attempt_no,
+            mutation_type=entry.mutation_type,
+            payload=safe_payload,
+            lane=entry.lane,
+            status=entry.status,
+            attempts=entry.attempts,
+            last_status_code=entry.last_status_code,
+            last_error=entry.last_error,
+            response=_scrub_audit_value(entry.response) if entry.response is not None else None,
+            updated_at=entry.updated_at,
+        )
+        with self._audit_lock:
+            self._outbox_records[entry.idempotency_key] = safe_entry
+
+    def get_outbox(self, idempotency_key: str) -> OutboxEntry | None:
+        with self._audit_lock:
+            return self._outbox_records.get(idempotency_key)
+
+    def list_outbox(self) -> list[OutboxEntry]:
+        with self._audit_lock:
+            return list(self._outbox_records.values())

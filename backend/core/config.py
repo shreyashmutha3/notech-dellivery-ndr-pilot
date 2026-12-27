@@ -57,13 +57,17 @@ class Settings:
         seed_path: Path | None = None,
     ) -> Settings:
         paths = {
-            "ndr_feed": os.getenv("TMS_PATH_NDR_FEED", "").strip(),
-            "pincode": os.getenv("TMS_PATH_PINCODE", "").strip(),
-            "reattempt": os.getenv("TMS_PATH_REATTEMPT", "").strip(),
-            "address_update": os.getenv("TMS_PATH_ADDRESS_UPDATE", "").strip(),
-            "prepaid": os.getenv("TMS_PATH_PREPAID", "").strip(),
-            "rto": os.getenv("TMS_PATH_RTO", "").strip(),
-            "opt_out": os.getenv("TMS_PATH_OPT_OUT", "").strip(),
+            "ndr_feed": os.getenv("TMS_PATH_NDR_FEED", "/v1/ndr").strip() or "/v1/ndr",
+            "shipment": os.getenv("TMS_PATH_SHIPMENT", "/v1/shipments/{awb}").strip() or "/v1/shipments/{awb}",
+            "pincode": os.getenv("TMS_PATH_PINCODE", "/v1/pincodes/{pincode}").strip() or "/v1/pincodes/{pincode}",
+            "reattempt": os.getenv("TMS_PATH_REATTEMPT", "/v1/shipments/{awb}/reattempt").strip() or "/v1/shipments/{awb}/reattempt",
+            "address_update": os.getenv("TMS_PATH_ADDRESS_UPDATE", "/v1/shipments/{awb}/address").strip() or "/v1/shipments/{awb}/address",
+            "prepaid": os.getenv("TMS_PATH_PREPAID", "/v1/shipments/{awb}/payment-mode").strip() or "/v1/shipments/{awb}/payment-mode",
+            "rto": os.getenv("TMS_PATH_RTO", "/v1/shipments/{awb}/rto").strip() or "/v1/shipments/{awb}/rto",
+            "opt_out": os.getenv("TMS_PATH_OPT_OUT", "/v1/shipments/{awb}/opt-out").strip() or "/v1/shipments/{awb}/opt-out",
+            "webhooks": os.getenv("TMS_PATH_WEBHOOKS", "/v1/webhooks").strip() or "/v1/webhooks",
+            "sandbox_ndr": os.getenv("TMS_PATH_SANDBOX_NDR", "/v1/sandbox/ndr").strip() or "/v1/sandbox/ndr",
+            "sandbox_tenants": os.getenv("TMS_PATH_SANDBOX_TENANTS", "/v1/sandbox/tenants").strip() or "/v1/sandbox/tenants",
         }
         poller_flag = (
             enable_background_poller

@@ -55,6 +55,7 @@ class PilotRuntime:
         self.tms_client = TMSClient(
             transport=transport,
             rate_limiter=rate_limiter,
+            outbox_store=self.repo,
             max_retries=settings.tms_max_retries,
             base_backoff_seconds=settings.tms_base_backoff_seconds,
         )
