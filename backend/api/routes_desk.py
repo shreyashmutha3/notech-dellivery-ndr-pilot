@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import FileResponse
 
+from backend.core.auth import require_ops_auth
 from backend.domain.models import (
+    HumanReplyRequest,
     NDRState,
     PIIRevealRequest,
     ReversalFlagRequest,
@@ -49,7 +51,11 @@ async def desk_console(request: Request) -> FileResponse:
 
 
 @router.get("/desk/queue")
-async def desk_queue(request: Request, limit: int = 100) -> dict[str, Any]:
+async def desk_queue(
+    request: Request,
+    limit: int = 100,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
     runtime = request.app.state.runtime
     now = datetime.now(timezone.utc)
     items = runtime.repo.state_machine.queue_snapshot(now)[: max(1, min(limit, 500))]
@@ -66,7 +72,11 @@ async def desk_queue(request: Request, limit: int = 100) -> dict[str, Any]:
 
 
 @router.get("/desk/{ndr_id}/transcript")
-async def desk_transcript(ndr_id: str, request: Request) -> dict[str, Any]:
+async def desk_transcript(
+    ndr_id: str,
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
     runtime = request.app.state.runtime
     rec = runtime.repo.state_machine.get(ndr_id)
     if rec is None:
@@ -92,6 +102,7 @@ async def desk_takeover(
     body: TakeoverRequest,
     request: Request,
     x_lock_version: str | None = Header(default=None, alias="X-Lock-Version"),
+    _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
     runtime = request.app.state.runtime
     expected_version = _resolve_lock_version(body.lock_version, x_lock_version)
@@ -112,6 +123,7 @@ async def desk_takeover(
             details={"expected_lock_version": expected_version, "error": str(exc)},
         )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    runtime.repo.save_record_state(rec)
     runtime.repo.append_audit(
         ndr_id=ndr_id,
         event_type="TAKEOVER_ACQUIRED",
@@ -135,6 +147,7 @@ async def desk_release(
     body: TakeoverRequest,
     request: Request,
     x_lock_version: str | None = Header(default=None, alias="X-Lock-Version"),
+    _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
     runtime = request.app.state.runtime
     expected_version = _resolve_lock_version(body.lock_version, x_lock_version)
@@ -157,6 +170,7 @@ async def desk_release(
             details={"expected_lock_version": expected_version, "error": str(exc)},
         )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    runtime.repo.save_record_state(rec)
     runtime.repo.append_audit(
         ndr_id=ndr_id,
         event_type="TAKEOVER_RELEASED",
@@ -174,8 +188,59 @@ async def desk_release(
     }
 
 
+@router.post("/desk/{ndr_id}/reply")
+async def desk_human_reply(
+    ndr_id: str,
+    body: HumanReplyRequest,
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
+    """Send a manual human agent reply (requires active HUMAN takeover lock)."""
+    runtime = request.app.state.runtime
+    rec = runtime.repo.state_machine.get(ndr_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Unknown ndr_id: {ndr_id}")
+    if rec.opted_out:
+        raise HTTPException(status_code=403, detail="Customer has opted out; messaging is permanently blocked.")
+    if rec.owner_type != "HUMAN":
+        raise HTTPException(status_code=409, detail="Take over the thread before sending a manual agent reply.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    scrubbed = runtime.repo.vault.scrub_free_text(
+        body.message,
+        redact_addresses=True,
+        redact_pincodes=True,
+    )
+    entry = {
+        "role": "agent",
+        "agent_id": body.agent_id,
+        "text": scrubbed,
+        "ts_utc": now_iso,
+    }
+    rec.transcript.append(entry)
+    runtime.repo.save_record_state(rec)
+    ev = runtime.repo.append_audit(
+        ndr_id=ndr_id,
+        event_type="HUMAN_REPLY_SENT",
+        actor=body.agent_id,
+        lock_version=rec.lock_version,
+        status_code=200,
+        details={"message_len": len(scrubbed)},
+    )
+    return {
+        "ndr_id": ndr_id,
+        "audit_seq": ev.seq,
+        "lock_version": rec.lock_version,
+        "message": entry,
+    }
+
+
 @router.get("/desk/{ndr_id}/timeline")
-async def desk_timeline(ndr_id: str, request: Request) -> dict[str, Any]:
+async def desk_timeline(
+    ndr_id: str,
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
     runtime = request.app.state.runtime
     rec = runtime.repo.state_machine.get(ndr_id)
     if rec is None:
@@ -199,6 +264,7 @@ async def desk_flag_reversal(
     body: ReversalFlagRequest,
     request: Request,
     x_idempotency_key: str | None = Header(default=None, alias="X-Idempotency-Key"),
+    _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
     """Idempotent, append-only reversal/escalation flag (never silently overwrites history)."""
     runtime = request.app.state.runtime
@@ -254,6 +320,7 @@ async def desk_pii_reveal(
     ndr_id: str,
     body: PIIRevealRequest,
     request: Request,
+    _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
     """Audited PII reveal (masked by default in UI; never stores raw PII in audit timeline)."""
     runtime = request.app.state.runtime
@@ -280,14 +347,20 @@ async def desk_pii_reveal(
 
 
 @router.get("/desk/dlq")
-async def desk_dlq(request: Request) -> dict[str, Any]:
+async def desk_dlq(
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
     runtime = request.app.state.runtime
     items = runtime.repo.list_dlq()
     return {"total": len(items), "items": items}
 
 
 @router.get("/desk/telemetry")
-async def desk_telemetry(request: Request) -> dict[str, Any]:
+async def desk_telemetry(
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
     runtime = request.app.state.runtime
     return {
         "summary": runtime.repo.telemetry.summary(),

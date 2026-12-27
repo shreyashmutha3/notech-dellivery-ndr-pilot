@@ -268,6 +268,11 @@ class PIIRevealRequest(BaseModel):
     reason: str = Field(..., min_length=3, max_length=240)
 
 
+class HumanReplyRequest(BaseModel):
+    agent_id: str = Field(..., min_length=1, max_length=64)
+    message: str = Field(..., min_length=1, max_length=2000)
+
+
 class EvalCreateConversationRequest(BaseModel):
     awb: str = Field(..., min_length=3, max_length=64)
     tms_api_key: str = Field(..., min_length=4, max_length=256)

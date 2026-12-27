@@ -22,7 +22,7 @@ services:
       - key: AI_ORCHESTRATOR_ENABLED
         value: "false"
       - key: CORS_ORIGINS
-        value: "http://localhost:5173,http://127.0.0.1:5173"
+        value: "https://notech-dellivery-ndr-pil.vercel.app,http://localhost:5173,http://127.0.0.1:5173"
       # Populate secrets in Render Dashboard (never commit real keys):
       # - TMS_BASE_URL
       # - TMS_API_KEY

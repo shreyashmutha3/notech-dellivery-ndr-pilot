@@ -49,9 +49,18 @@ class Settings:
     enable_eval_hooks: bool = False
     outbox_encryption_key: str = ""
 
+    ops_auth_required: bool = True
+    ops_username: str = "gurugram_ops"
+    ops_password: str = ""
+    ops_session_secret: str = ""
+
     static_desk_path: Path = BASE_DIR / "static" / "desk.html"
     frontend_dist_path: Path = BASE_DIR / "frontend" / "dist"
-    cors_origins: tuple[str, ...] = ("http://localhost:5173", "http://127.0.0.1:5173")
+    cors_origins: tuple[str, ...] = (
+        "https://notech-dellivery-ndr-pil.vercel.app",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    )
 
     @classmethod
     def from_env(
@@ -114,12 +123,16 @@ class Settings:
             ollama_keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "10m").strip(),
             enable_eval_hooks=_as_bool(os.getenv("ENABLE_EVAL_HOOKS"), default=False),
             outbox_encryption_key=os.getenv("OUTBOX_ENCRYPTION_KEY", "").strip(),
+            ops_auth_required=_as_bool(os.getenv("OPS_AUTH_REQUIRED"), default=True),
+            ops_username=os.getenv("OPS_USERNAME", "gurugram_ops").strip() or "gurugram_ops",
+            ops_password=os.getenv("OPS_PASSWORD", ""),
+            ops_session_secret=os.getenv("OPS_SESSION_SECRET", "").strip(),
             cors_origins=tuple(
-                o.strip()
+                o.strip().rstrip("/")
                 for o in os.getenv(
                     "CORS_ORIGINS",
-                    "http://localhost:5173,http://127.0.0.1:5173",
+                    "https://notech-dellivery-ndr-pil.vercel.app,http://localhost:5173,http://127.0.0.1:5173",
                 ).split(",")
-                if o.strip()
+                if o.strip() and o.strip() != "*"
             ),
         )

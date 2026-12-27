@@ -11,7 +11,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.api import routes_desk, routes_eval, routes_health, routes_ndr, routes_webhooks
+from backend.api import routes_auth, routes_desk, routes_eval, routes_health, routes_ndr, routes_webhooks
+from backend.core.auth import OpsAuthManager
 from backend.core.config import Settings
 from backend.core.crypto import OutboxCipher
 from backend.integrations.poller import NDRPoller
@@ -33,6 +34,12 @@ class PilotRuntime:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.cipher = OutboxCipher(settings.outbox_encryption_key)
+        self.ops_auth = OpsAuthManager(
+            username=settings.ops_username,
+            password=settings.ops_password,
+            session_secret=settings.ops_session_secret or settings.outbox_encryption_key,
+            auth_required=settings.ops_auth_required,
+        )
         if settings.db_backend == "postgres" and settings.database_url:
             self.repo: PilotRepository = PostgresPilotRepository(
                 database_url=settings.database_url,
@@ -131,10 +138,11 @@ def create_app(*, enable_poller: bool | None = None, seed_path: Path | None = No
             CORSMiddleware,
             allow_origins=list(settings.cors_origins),
             allow_credentials=True,
-            allow_methods=["*"],
-            allow_headers=["*"],
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Lock-Version", "X-Idempotency-Key"],
         )
 
+    app.include_router(routes_auth.router)
     app.include_router(routes_health.router)
     app.include_router(routes_webhooks.router)
     app.include_router(routes_ndr.router)

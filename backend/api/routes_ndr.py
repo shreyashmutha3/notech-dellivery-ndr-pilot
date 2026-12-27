@@ -5,8 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
+from backend.core.auth import require_ops_auth
 from backend.domain.models import CustomerReplyRequest
 
 router = APIRouter()
@@ -17,6 +18,7 @@ async def handle_customer_reply(
     ndr_id: str,
     body: CustomerReplyRequest,
     request: Request,
+    _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
     runtime = request.app.state.runtime
     now_utc = (
