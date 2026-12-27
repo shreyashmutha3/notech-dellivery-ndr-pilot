@@ -22,15 +22,21 @@ const AUTO_REFRESH_MS = 15000;
 function formatTime(iso) {
   if (!iso) return "—";
   try {
-    return new Date(iso).toLocaleString("en-IN", {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return d.toLocaleString("en-IN", {
       hour: "2-digit",
       minute: "2-digit",
       day: "2-digit",
       month: "short",
     });
   } catch {
-    return iso;
+    return String(iso);
   }
+}
+
+export function normalizeArray(value) {
+  return Array.isArray(value) ? value : [];
 }
 
 export default function LiveOpsConsole({ dark }) {
@@ -96,14 +102,17 @@ export default function LiveOpsConsole({ dark }) {
         apiFetch("/desk/telemetry", { onUnauthorized: handleUnauthorized }),
         apiFetch("/desk/dlq", { onUnauthorized: handleUnauthorized }),
       ]);
-      const items = qData?.items || [];
+      const items = normalizeArray(qData?.items);
       setQueue(items);
-      setQueueTotal(Number(qData?.total ?? items.length));
-      setTelemetry(tData);
-      setDlqItems(dData?.items || []);
-      setDlqTotal(Number(dData?.total ?? 0));
+      setQueueTotal(Number.isFinite(Number(qData?.total)) ? Number(qData.total) : items.length);
+      setTelemetry(tData && typeof tData === "object" ? tData : null);
+      const dlq = normalizeArray(dData?.items);
+      setDlqItems(dlq);
+      setDlqTotal(Number.isFinite(Number(dData?.total)) ? Number(dData.total) : dlq.length);
       setLastSyncedAt(new Date());
-      setSelectedId((prev) => (prev && items.some((x) => x.ndr_id === prev) ? prev : items[0]?.ndr_id || ""));
+      setSelectedId((prev) =>
+        prev && items.some((x) => x && x.ndr_id === prev) ? prev : items[0]?.ndr_id || "",
+      );
     } catch (err) {
       if (err?.status !== 401) {
         setQueueError(err?.message || "Failed to load queue from backend.");
@@ -130,8 +139,8 @@ export default function LiveOpsConsole({ dark }) {
           onUnauthorized: handleUnauthorized,
         }),
       ]);
-      setThread(trData);
-      setTimeline(tlData?.timeline || []);
+      setThread(trData && typeof trData === "object" ? trData : null);
+      setTimeline(normalizeArray(tlData?.timeline));
     } catch (err) {
       if (err?.status !== 401) {
         setActionMsg({ type: "err", text: err?.message || "Failed to load conversation." });
@@ -266,6 +275,7 @@ export default function LiveOpsConsole({ dark }) {
   const filteredQueue = useMemo(() => {
     const q = search.trim().toLowerCase();
     return queue.filter((item) => {
+      if (!item || typeof item !== "object") return false;
       if (filter === "needs_attention" && !["OUTBOUND_SENT", "REMINDER_SENT", "AWAITING_CONFIRMATION", "INGESTED"].includes(item.state)) return false;
       if (filter === "rescued" && item.state !== "RESOLVED") return false;
       if (filter === "escalated" && !["ESCALATED_DESK", "CLOSED_POLITELY"].includes(item.state)) return false;
@@ -278,7 +288,7 @@ export default function LiveOpsConsole({ dark }) {
     });
   }, [queue, filter, search]);
 
-  const summary = telemetry?.summary || null;
+  const summary = telemetry?.summary && typeof telemetry.summary === "object" ? telemetry.summary : null;
 
   if (!session) {
     return (
@@ -553,8 +563,8 @@ export default function LiveOpsConsole({ dark }) {
 
           {revealedPii && (
             <div className="mx-4 mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              <div className="font-semibold">Audited PII Reveal (seq #{revealedPii.audit_seq})</div>
-              <div>Phone: {revealedPii.phone} · Address: {revealedPii.address?.line1}, {revealedPii.address?.pincode}</div>
+              <div className="font-semibold">Audited PII Reveal (seq #{revealedPii.audit_seq ?? "—"})</div>
+              <div>Phone: {revealedPii.phone || "—"} · Address: {revealedPii.address?.line1 || "—"}, {revealedPii.address?.pincode || "—"}</div>
             </div>
           )}
 
@@ -564,11 +574,11 @@ export default function LiveOpsConsole({ dark }) {
                 <div className={`text-xs text-center py-10 ${subText}`}>DLQ is empty — zero malformed records quarantined.</div>
               ) : (
                 <div className="space-y-2">
-                  {dlqItems.map((d) => (
-                    <div key={d.dlq_id} className={`border rounded-lg p-3 text-xs ${dark ? "border-slate-800 bg-slate-950" : "border-slate-200 bg-slate-50"}`}>
-                      <div className="font-semibold">Line {d.line_no ?? "—"} · {d.error}</div>
-                      <div className={subText}>{d.detail}</div>
-                      <div className="font-mono text-[10px] mt-1 break-all">sha256: {d.payload_sha256}</div>
+                  {dlqItems.map((d, idx) => (
+                    <div key={d?.dlq_id || idx} className={`border rounded-lg p-3 text-xs ${dark ? "border-slate-800 bg-slate-950" : "border-slate-200 bg-slate-50"}`}>
+                      <div className="font-semibold">Line {d?.line_no ?? "—"} · {d?.error || "UNKNOWN"}</div>
+                      <div className={subText}>{d?.detail || "—"}</div>
+                      <div className="font-mono text-[10px] mt-1 break-all">sha256: {d?.payload_sha256 || "—"}</div>
                     </div>
                   ))}
                 </div>
@@ -582,17 +592,17 @@ export default function LiveOpsConsole({ dark }) {
                 <div className={`text-xs text-center py-10 ${subText}`}>No audit events recorded yet.</div>
               ) : (
                 <div className="space-y-2">
-                  {timeline.map((ev) => (
-                    <div key={ev.seq} className={`border rounded-lg p-3 text-xs ${dark ? "border-slate-800 bg-slate-950" : "border-slate-200 bg-slate-50"}`}>
+                  {timeline.map((ev, idx) => (
+                    <div key={ev?.seq ?? idx} className={`border rounded-lg p-3 text-xs ${dark ? "border-slate-800 bg-slate-950" : "border-slate-200 bg-slate-50"}`}>
                       <div className="flex items-center justify-between font-semibold">
-                        <span>#{ev.seq} · {ev.event_type}</span>
-                        <span className={subText}>{formatTime(ev.ts_utc)}</span>
+                        <span>#{ev?.seq ?? idx + 1} · {ev?.event_type || "EVENT"}</span>
+                        <span className={subText}>{formatTime(ev?.ts_utc)}</span>
                       </div>
                       <div className={`text-[11px] mt-1 ${subText}`}>
-                        actor: {ev.actor}
-                        {ev.lock_version != null ? ` · lock v${ev.lock_version}` : ""}
-                        {ev.status_code != null ? ` · HTTP ${ev.status_code}` : ""}
-                        {ev.idempotency_key ? ` · key: ${ev.idempotency_key}` : ""}
+                        actor: {ev?.actor || "unknown"}
+                        {ev?.lock_version != null ? ` · lock v${ev.lock_version}` : ""}
+                        {ev?.status_code != null ? ` · HTTP ${ev.status_code}` : ""}
+                        {ev?.idempotency_key ? ` · key: ${ev.idempotency_key}` : ""}
                       </div>
                     </div>
                   ))}
@@ -600,26 +610,26 @@ export default function LiveOpsConsole({ dark }) {
               )
             ) : (
               <div className="space-y-3">
-                {(thread.transcript || []).length === 0 ? (
-                  <div className={`text-xs text-center py-8 ${subText}`}>No messages yet for {thread.ndr_id}.</div>
+                {normalizeArray(thread?.transcript).length === 0 ? (
+                  <div className={`text-xs text-center py-8 ${subText}`}>No messages yet for {thread?.ndr_id || selectedId}.</div>
                 ) : (
-                  thread.transcript.map((m, idx) => (
+                  normalizeArray(thread?.transcript).map((m, idx) => (
                     <div
-                      key={`${m.ts_utc || idx}-${idx}`}
+                      key={`${m?.ts_utc || idx}-${idx}`}
                       className={`max-w-[85%] rounded-xl px-3.5 py-2.5 text-xs ${
-                        m.role === "customer"
+                        m?.role === "customer"
                           ? dark ? "bg-slate-800 text-slate-100" : "bg-slate-100 text-slate-900"
-                          : m.role === "agent"
+                          : m?.role === "agent"
                             ? "ml-auto bg-amber-600 text-white"
-                            : m.role === "system"
+                            : m?.role === "system"
                               ? "mx-auto text-center bg-rose-500/10 text-rose-600 border border-rose-500/20"
                               : "ml-auto bg-sky-600 text-white"
                       }`}
                     >
                       <div className="text-[10px] opacity-80 mb-0.5 uppercase tracking-wide">
-                        {m.role === "agent" ? `Agent (${m.agent_id || "ops"})` : m.role} · {formatTime(m.ts_utc)}
+                        {m?.role === "agent" ? `Agent (${m?.agent_id || "ops"})` : m?.role || "message"} · {formatTime(m?.ts_utc)}
                       </div>
-                      <div>{m.text}</div>
+                      <div>{String(m?.text ?? "")}</div>
                     </div>
                   ))
                 )}

@@ -1,3 +1,4 @@
+import ErrorBoundary from "./components/ErrorBoundary";
 import LiveOpsConsole from "./components/LiveOpsConsole";
 import React, { useMemo, useState } from "react";
 
@@ -1017,6 +1018,7 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+        <ErrorBoundary key={activeTab} name={activeTab} darkMode={darkMode}>
         {/* ======================== TAB 1: EXECUTIVE OVERVIEW ======================== */}
         {activeTab === "overview" && (
           <div className="space-y-6">
@@ -1163,7 +1165,7 @@ export default function App() {
         )}
 
         {/* ======================== TAB 2: LIVE DESK CONSOLE (REAL API) ======================== */}
-        {activeTab === "desk" && <LiveOpsConsole dark={dark} />}
+        {activeTab === "desk" && <LiveOpsConsole dark={darkMode} />}
 
         {/* ======================== TAB 3: SAFETY & RULES SIMULATOR ======================== */}
         {activeTab === "simulator" && (
@@ -1525,6 +1527,7 @@ export default function App() {
             </div>
           </div>
         )}
+        </ErrorBoundary>
       </main>
     </div>
   );
