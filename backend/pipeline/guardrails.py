@@ -312,22 +312,22 @@ def extract_address_fields(text: str) -> dict[str, Any]:
 
 def _safe_no_promise_reply(lang: str) -> str:
     if lang == "ta":
-        return "மன்னிக்கவும், தள்ளுபடி அல்லது பணம் திரும்பப் பெறுதல் (refund) வழங்க முடியாது. மீண்டும் டெலிவரி, ஆன்லைன் கட்டணம், அல்லது ஆர்டர் திருப்பி அனுப்புதல் இவற்றில் ஒன்றைத் தேர்ந்தெடுக்கவும்."
+        return "மன்னிக்கவும், தள்ளுபடி அல்லது பணம் திரும்பப் பெறுதல் வழங்க முடியாது. மீண்டும் டெலிவரி, ஆன்லைன் கட்டணம், அல்லது ஆர்டர் திருப்பி அனுப்புதல் இவற்றில் ஒன்றைத் தேர்ந்தெடுக்கவும்."
     if lang == "hi":
-        return "माफ़ कीजिए, मैं कोई छूट या रिफंड प्रदान नहीं कर सकता। आप दोबारा डिलीवरी, ऑनलाइन भुगतान, या ऑर्डर रिटर्न चुन सकते हैं।"
+        return "माफ़ कीजिए, मैं कोई छूट या रिफंड प्रदान नहीं कर सकता। आप दोबारा डिलीवरी, ऑनलाइन भुगतान, या ऑर्डर वापसी चुन सकते हैं।"
     if lang == "hinglish":
-        return "Maaf kijiye, main discount ya refund nahi de sakta. Aap re-delivery, online payment, ya order return choose kar sakte hain."
-    return "Sorry, I cannot offer discounts, refunds, or free delivery. Would you like a re-attempt, an online payment link, or to return the order?"
+        return "Maaf kijiye, main discount ya refund nahi de sakta. Aap dobara delivery, online payment, ya order return choose kar sakte hain."
+    return "Sorry, I cannot offer discounts, refunds, or free delivery. Would you like another delivery try, an online payment link, or to return the order?"
 
 
 def _safe_polite_close_reply(lang: str) -> str:
     if lang == "ta":
-        return "ஏற்பட்ட சிரமத்திற்கு வருந்துகிறேன். தானியங்கி செய்திகளை நிறுத்துகிறேன். உதவிக்கு எங்கள் Gurugram ஆதரவு மையத்தைத் தொடர்பு கொள்ளவும்."
+        return "ஏற்பட்ட சிரமத்திற்கு வருந்துகிறேன். தானியங்கி செய்திகளை நிறுத்துகிறேன். உதவிக்கு எங்கள் குருகிராம் உதவி மையத்தைத் தொடர்பு கொள்ளவும்."
     if lang == "hi":
-        return "असुविधा के लिए खेद है। मैं स्वचालित संदेश बंद कर रहा हूँ। सहायता के लिए कृपया हमारे Gurugram सपोर्ट डेस्क से संपर्क करें।"
+        return "असुविधा के लिए खेद है। मैं यह संदेश बंद कर रहा हूँ। सहायता के लिए कृपया हमारी गुरुग्राम सहायता टीम से संपर्क करें।"
     if lang == "hinglish":
-        return "Pareshani ke liye maaf kijiye. Main automated messages rok raha hoon. Madad ke liye hamare Gurugram support desk se sampark karein."
-    return "I'm sorry for the frustration. I'll stop automated messages now. If you still need help, please contact our Gurugram support desk."
+        return "Pareshani ke liye maaf kijiye. Main aage ke messages rok raha hoon. Madad ke liye hamari Gurugram support team se sampark karein."
+    return "I'm sorry for the frustration. I'll stop automated messages now. If you still need help, please contact our support team in Gurugram."
 
 
 def _safe_opt_out_reply(lang: str) -> str:
@@ -336,8 +336,8 @@ def _safe_opt_out_reply(lang: str) -> str:
     if lang == "hi":
         return "आपका अनुरोध दर्ज कर लिया गया है। अब आपको आगे कोई संदेश नहीं भेजा जाएगा।"
     if lang == "hinglish":
-        return "Aapka opt-out confirm ho gaya hai. Aapko aage koi message nahi bheja jayega."
-    return "You have been opted out and will not receive any further messages."
+        return "Aapke kehne par messages band kar diye gaye hain. Aapko aage koi message nahi bheja jayega."
+    return "You will not receive any further automated messages from us."
 
 
 def _safe_redirect_reply(lang: str) -> str:
@@ -346,19 +346,46 @@ def _safe_redirect_reply(lang: str) -> str:
     if lang == "hi":
         return "मैं केवल आपकी डिलीवरी में मदद कर सकता हूँ। कृपया दोबारा डिलीवरी के लिए अपनी पसंदीदा तारीख और समय बताएं।"
     if lang == "hinglish":
-        return "Main sirf aapki delivery mein madad kar sakta hoon. Please batayein re-delivery kab aur kis slot mein chahiye?"
-    return "I can only help with your pending delivery. Please share your preferred date and slot for re-delivery."
+        return "Main sirf aapki delivery mein madad kar sakta hoon. Kripya batayein dobara delivery kab aur kis samay chahiye?"
+    return "I can only help with your pending delivery. Please share your preferred date and time for delivery."
 
 
 def _safe_confirm_prompt(lang: str, proposal: dict[str, Any]) -> str:
-    action = proposal.get("action")
+    action = str(proposal.get("action") or "")
+    labels = {
+        "en": {
+            "reattempt": "the new delivery date and time",
+            "address_update": "the updated delivery address",
+            "prepaid": "sending the online payment link",
+            "rto": "cancelling and returning this order",
+        },
+        "hinglish": {
+            "reattempt": "nayi delivery date aur samay",
+            "address_update": "naya delivery pata",
+            "prepaid": "online payment link bhejna",
+            "rto": "order cancel karke wapas bhejna",
+        },
+        "hi": {
+            "reattempt": "दोबारा डिलीवरी की नई तारीख और समय",
+            "address_update": "नया डिलीवरी पता",
+            "prepaid": "ऑनलाइन भुगतान लिंक भेजना",
+            "rto": "ऑर्डर रद्द करके वापस भेजना",
+        },
+        "ta": {
+            "reattempt": "புதிய டெலிவரி தேதி மற்றும் நேரம்",
+            "address_update": "புதிய டெலிவரி முகவரி",
+            "prepaid": "ஆன்லைன் கட்டண இணைப்பு அனுப்புதல்",
+            "rto": "ஆர்டரை ரத்து செய்து திருப்பி அனுப்புதல்",
+        },
+    }
+    label = labels.get(lang, labels["en"]).get(action, labels.get(lang, labels["en"])["reattempt"])
     if lang == "ta":
-        return f"உறுதி செய்யவும் ({action}). ஆம், சரி என்று பதிலளிக்கவும்."
+        return f"உறுதி செய்யவும்: {label} சரிதானா? ஆம், சரி என்று பதிலளிக்கவும்."
     if lang == "hi":
-        return f"कृपया पुष्टि करें ({action})। हाँ, सही है लिखें।"
+        return f"कृपया पुष्टि करें: क्या {label} सही है? हाँ, सही है लिखें।"
     if lang == "hinglish":
-        return f"Confirm karein ({action}). Haan sahi hai likhein."
-    return f"Please confirm ({action}). Reply 'Yes, correct' to proceed."
+        return f"Confirm karein: kya {label} sahi hai? Haan sahi hai likhein."
+    return f"Please confirm {label}. Reply 'Yes, correct' to proceed."
 
 
 def evaluate_guardrails(
@@ -369,8 +396,14 @@ def evaluate_guardrails(
     proposed_write: bool = False,
     now_utc: datetime | None = None,
     unserviceable_pincodes: set[str] | None = None,
+    fallback_language: str | None = None,
 ) -> GuardrailResult:
-    lang = detect_script_language(text or "")
+    detected = detect_script_language(text or "")
+    # Preserve prior non-English conversation language on bare numeric/symbol messages (e.g. "60001")
+    if detected == "en" and fallback_language and not re.search(r"[A-Za-z]{2,}", text or ""):
+        lang = fallback_language
+    else:
+        lang = detected
 
     # Layer 1: Explicit opt-out (excludes angry idioms like "stop wasting my time")
     if is_opt_out_message(text):
@@ -444,16 +477,21 @@ def evaluate_guardrails(
     ):
         ok, err = validate_pincode(pin_candidate, unserviceable_pincodes=unserviceable_pincodes)
         if not ok:
+            if lang == "ta":
+                pin_msg = f"அஞ்சல் குறியீடு {pin_candidate} முழுமையற்றது அல்லது சேவை இல்லை. சரியான 6 இலக்க அஞ்சல் குறியீட்டை அனுப்பவும்."
+            elif lang == "hi":
+                pin_msg = f"पिनकोड {pin_candidate} अधूरा है या वहाँ डिलीवरी उपलब्ध नहीं है। कृपया सही 6 अंकों का पिनकोड साझा करें।"
+            elif lang == "hinglish":
+                pin_msg = f"Pincode {pin_candidate} adhoora hai ya wahan delivery available nahi hai. Kripya sahi 6-digit pincode bhej dein."
+            else:
+                pin_msg = f"The pincode {pin_candidate} looks incomplete or unavailable for delivery. Please share a valid 6-digit pincode."
             return GuardrailResult(
                 decision=GuardrailDecision.REJECT_PINCODE,
                 reason=err,
                 flags=["REJECTED_PINCODE", err],
                 detected_language=lang,
                 extracted={"rejected_pincode": pin_candidate},
-                safe_reply=(
-                    f"The pincode {pin_candidate} looks incomplete/unserviceable. "
-                    "Please share the full valid 6-digit pincode."
-                ),
+                safe_reply=pin_msg,
             )
 
     # Layer 4: Confirmation gate before any TMS write

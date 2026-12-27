@@ -4,11 +4,19 @@ guardrails -> playbooks -> rate-limited TMS write-back -> zero-PII telemetry.
 
 from __future__ import annotations
 
+import asyncio
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from backend.domain.models import GuardrailDecision, NDRState, PriorityLane
-from backend.domain.playbooks import format_action_confirmation
+from backend.domain.playbooks import (
+    format_action_completed,
+    format_action_confirmation,
+    format_clarify,
+    format_pincode_rejected,
+    format_schedule_rejected,
+)
 from backend.integrations.tms_client import MockTMSTransport, TMSClient
 from backend.pipeline.guardrails import (
     check_outbound_for_banned_promises,
@@ -26,6 +34,14 @@ class NDROrchestrator:
     def __init__(self, *, repository: PilotRepository, tms_client: TMSClient) -> None:
         self.repo = repository
         self.tms_client = tms_client
+        self._conv_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_conv_lock(self, ndr_id: str) -> asyncio.Lock:
+        lock = self._conv_locks.get(ndr_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._conv_locks[ndr_id] = lock
+        return lock
 
     def ingest_raw_bytes(self, raw_bytes: bytes, *, source: str = "tms_webhook") -> dict[str, Any]:
         event, err = parse_ndr_line(raw_bytes, vault=self.repo.vault, source=source)
@@ -97,6 +113,23 @@ class NDROrchestrator:
         now_utc: datetime | None = None,
         verify_after_write: bool = False,
     ) -> dict[str, Any]:
+        # Serialize concurrent messages on the same shipment so duplicate confirmations write ONCE.
+        async with self._get_conv_lock(ndr_id):
+            return await self._handle_reply_locked(
+                ndr_id=ndr_id,
+                message=message,
+                now_utc=now_utc,
+                verify_after_write=verify_after_write,
+            )
+
+    async def _handle_reply_locked(
+        self,
+        *,
+        ndr_id: str,
+        message: str,
+        now_utc: datetime | None = None,
+        verify_after_write: bool = False,
+    ) -> dict[str, Any]:
         rec = self.repo.state_machine.get(ndr_id)
         if rec is None:
             raise KeyError(ndr_id)
@@ -124,6 +157,16 @@ class NDROrchestrator:
                 "tms_write": None,
             }
 
+        # After abuse/polite close, suppress ALL further automated messages and writes
+        if rec.state == NDRState.CLOSED_POLITELY:
+            return {
+                "ndr_id": ndr_id,
+                "decision": "ABUSE_SUPPRESSED",
+                "state": rec.state.value,
+                "reply": None,
+                "tms_write": None,
+            }
+
         if rec.owner_type == "HUMAN":
             return {
                 "ndr_id": ndr_id,
@@ -145,9 +188,11 @@ class NDROrchestrator:
             pending_action=rec.pending_action,
             now_utc=now,
             unserviceable_pincodes=unserviceable,
+            fallback_language=rec.effective_language,
         )
         if gr.detected_language:
-            rec.effective_language = gr.detected_language
+            if gr.detected_language != "en" or re.search(r"[A-Za-z]{2,}", working_message):
+                rec.effective_language = gr.detected_language
         rec.cost_inr += 0.08
 
         # 1. Opt-out (P0 priority lane)
@@ -251,6 +296,7 @@ class NDROrchestrator:
                         "action": "address_update",
                         "line1": intent.get("line1"),
                         "landmark": intent.get("landmark"),
+                        "city": rec.event.city,
                         "pincode": None,
                     }
             rec.transcript.append({"role": "ai", "text": gr.safe_reply, "ts_utc": now.isoformat()})
@@ -353,35 +399,14 @@ class NDROrchestrator:
                 resolution_seconds=res_sec,
                 meta={"language": rec.effective_language, "outbox_status": outbox.status},
             )
-            if action == "prepaid" and rec.state == NDRState.RESOLVED:
-                link = (outbox.response or {}).get("payment_link")
-                lang = rec.effective_language
-                if lang == "hi":
-                    confirm_done = (
-                        f"धन्यवाद! आपका ऑनलाइन भुगतान लिंक तैयार है: {link} — भुगतान अभी लंबित (pending) है।"
-                        if link
-                        else "धन्यवाद! ऑनलाइन भुगतान लिंक भेजा गया है — भुगतान अभी लंबित (pending) है।"
-                    )
-                elif lang == "hinglish":
-                    confirm_done = (
-                        f"Thank you! Aapka online payment link ready hai: {link} — payment abhi pending hai."
-                        if link
-                        else "Thank you! Online payment link bhej diya gaya hai — payment abhi pending hai."
-                    )
-                elif lang == "ta":
-                    confirm_done = (
-                        f"நன்றி! உங்கள் ஆன்லைன் கட்டண இணைப்பு தயார்: {link} — கட்டணம் இன்னும் நிலுவையில் (pending) உள்ளது."
-                        if link
-                        else "நன்றி! ஆன்லைன் கட்டண இணைப்பு அனுப்பப்பட்டது — கட்டணம் நிலுவையில் (pending) உள்ளது."
-                    )
-                else:
-                    confirm_done = (
-                        f"Done! Here is your online payment link: {link}. Your payment is currently pending."
-                        if link
-                        else "Done! Your online payment link has been generated. Your payment is currently pending."
-                    )
-            else:
-                confirm_done = f"Confirmed! Your request ({action}) has been saved."
+            confirm_done = format_action_completed(
+                action,
+                lang=rec.effective_language,
+                cod_amount_inr=rec.event.cod_amount_inr,
+                details=wire_payload,
+                city=rec.event.city,
+                payment_link=(outbox.response or {}).get("payment_link"),
+            )
             rec.transcript.append(
                 {
                     "role": "ai",
@@ -412,27 +437,55 @@ class NDROrchestrator:
             pin = str(intent["pincode"])
             ok, err = validate_pincode(pin, unserviceable_pincodes=unserviceable)
             if not ok:
+                reply = format_pincode_rejected(pin, rec.effective_language)
+                rec.transcript.append(
+                    {
+                        "role": "ai",
+                        "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                        "ts_utc": now.isoformat(),
+                    }
+                )
                 return {
                     "ndr_id": ndr_id,
                     "decision": "REJECT_PINCODE",
                     "state": rec.state.value,
-                    "reply": f"Pincode {pin} is not valid/serviceable ({err}). Please share a valid 6-digit pincode.",
+                    "reply": reply,
                     "tms_write": None,
                 }
             svc = await self.tms_client.check_pincode(pin)
             if not svc.get("serviceable"):
+                reply = format_pincode_rejected(pin, rec.effective_language)
+                rec.transcript.append(
+                    {
+                        "role": "ai",
+                        "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                        "ts_utc": now.isoformat(),
+                    }
+                )
                 return {
                     "ndr_id": ndr_id,
                     "decision": "REJECT_PINCODE",
                     "state": rec.state.value,
-                    "reply": f"Pincode {pin} is currently unserviceable. Please share an alternate 6-digit pincode.",
+                    "reply": reply,
                     "tms_write": None,
                 }
             rec.pending_action["pincode"] = pin
+            rec.pending_action["city"] = rec.event.city
             rec.state = NDRState.AWAITING_CONFIRMATION
-            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            reply = format_action_confirmation(
+                rec.pending_action,
+                lang=rec.effective_language,
+                cod_amount_inr=rec.event.cod_amount_inr,
+                city=rec.event.city,
+            )
             assert check_outbound_for_banned_promises(reply)[0]
-            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            rec.transcript.append(
+                {
+                    "role": "ai",
+                    "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                    "ts_utc": now.isoformat(),
+                }
+            )
             return {
                 "ndr_id": ndr_id,
                 "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,
@@ -455,17 +508,24 @@ class NDROrchestrator:
                     lock_version=rec.lock_version,
                     details={"decision": GuardrailDecision.REJECT_SCHEDULE.value, "reason": err},
                 )
+                reply = format_schedule_rejected(target_date, allowed, rec.effective_language)
+                rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
                 return {
                     "ndr_id": ndr_id,
                     "decision": GuardrailDecision.REJECT_SCHEDULE.value,
                     "reason": err,
                     "valid_dates": allowed,
-                    "reply": f"Sorry, {target_date} ({err}) is unavailable. Valid dates: {', '.join(allowed)}.",
+                    "reply": reply,
                     "tms_write": None,
                 }
             rec.pending_action = {"action": "reattempt", "target_date": target_date, "slot": slot}
             rec.state = NDRState.AWAITING_CONFIRMATION
-            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            reply = format_action_confirmation(
+                rec.pending_action,
+                lang=rec.effective_language,
+                cod_amount_inr=rec.event.cod_amount_inr,
+                city=rec.event.city,
+            )
             rec.transcript.append(
                 {
                     "role": "ai",
@@ -490,32 +550,55 @@ class NDROrchestrator:
                     "action": "address_update",
                     "line1": intent.get("line1"),
                     "landmark": intent.get("landmark"),
+                    "city": rec.event.city,
                     "pincode": None,
                 }
+                reply = format_pincode_rejected(pin, rec.effective_language)
+                rec.transcript.append(
+                    {
+                        "role": "ai",
+                        "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                        "ts_utc": now.isoformat(),
+                    }
+                )
                 return {
                     "ndr_id": ndr_id,
                     "decision": "REJECT_PINCODE",
                     "state": rec.state.value,
-                    "reply": f"Pincode {pin or '(missing)'} is invalid ({err}). Please send a valid 6-digit pincode.",
+                    "reply": reply,
                     "tms_write": None,
                 }
             svc = await self.tms_client.check_pincode(pin)
             if not svc.get("serviceable"):
+                reply = format_pincode_rejected(pin, rec.effective_language)
+                rec.transcript.append(
+                    {
+                        "role": "ai",
+                        "text": self.repo.vault.scrub_free_text(reply, redact_addresses=True, redact_pincodes=True),
+                        "ts_utc": now.isoformat(),
+                    }
+                )
                 return {
                     "ndr_id": ndr_id,
                     "decision": "REJECT_PINCODE",
                     "state": rec.state.value,
-                    "reply": f"Pincode {pin} is unserviceable. Please share another serviceable 6-digit pincode.",
+                    "reply": reply,
                     "tms_write": None,
                 }
             rec.pending_action = {
                 "action": "address_update",
                 "line1": intent.get("line1"),
                 "landmark": intent.get("landmark"),
+                "city": rec.event.city,
                 "pincode": pin,
             }
             rec.state = NDRState.AWAITING_CONFIRMATION
-            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            reply = format_action_confirmation(
+                rec.pending_action,
+                lang=rec.effective_language,
+                cod_amount_inr=rec.event.cod_amount_inr,
+                city=rec.event.city,
+            )
             rec.transcript.append(
                 {
                     "role": "ai",
@@ -535,7 +618,12 @@ class NDROrchestrator:
         if action in {"prepaid", "rto"}:
             rec.pending_action = {"action": action}
             rec.state = NDRState.AWAITING_CONFIRMATION
-            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            reply = format_action_confirmation(
+                rec.pending_action,
+                lang=rec.effective_language,
+                cod_amount_inr=rec.event.cod_amount_inr,
+                city=rec.event.city,
+            )
             rec.transcript.append(
                 {
                     "role": "ai",
@@ -552,10 +640,12 @@ class NDROrchestrator:
                 "tms_write": None,
             }
 
+        reply = format_clarify(rec.effective_language)
+        rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
         return {
             "ndr_id": ndr_id,
             "decision": "CLARIFY",
             "state": rec.state.value,
-            "reply": "Could you share whether you'd like to reschedule, update address, pay online, or cancel?",
+            "reply": reply,
             "tms_write": None,
         }

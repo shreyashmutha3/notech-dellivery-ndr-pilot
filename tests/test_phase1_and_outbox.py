@@ -162,7 +162,8 @@ def test_eval_hooks_gated_and_isolated_per_api_key(monkeypatch) -> None:
     assert turn1.status_code == 200
     t_body = turn1.json()
     assert set(t_body.keys()) == {"messages"}
-    assert "opted out" in t_body["messages"][0]["text"].lower()
+    assert "will not receive" in t_body["messages"][0]["text"].lower()
+    assert "opt-out" not in t_body["messages"][0]["text"].lower()
     assert mock_a.applied_mutations[0]["mutation_type"] == "opt_out"
     assert mock_a.applied_mutations[0]["payload"] == {}
 
