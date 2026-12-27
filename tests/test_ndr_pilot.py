@@ -310,12 +310,9 @@ def test_desk_console_ui_header_lock_version_and_transcript() -> None:
     assert health.status_code == 200
     assert health.json()["dnd_gate"]["dnd_quiet_hours_enabled"] is False
 
-    desk_html = client.get("/desk")
-    assert desk_html.status_code == 200
-    assert "text/html" in desk_html.headers["content-type"]
-    assert "Gurugram NDR Desk Console" in desk_html.text
-    assert "X-Lock-Version" in desk_html.text
-    assert "Redacted DLQ Drawer" in desk_html.text
+    legacy_desk = client.get("/desk")
+    assert legacy_desk.status_code == 410
+    assert "retired" in legacy_desk.json()["detail"].lower()
 
     # Seed one event via webhook and exercise X-Lock-Version header takeover/release
     first_line = (ROOT / "ndr_events.jsonl").read_text(encoding="utf-8").splitlines()[0]

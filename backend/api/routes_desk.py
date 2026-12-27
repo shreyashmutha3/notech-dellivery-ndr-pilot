@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import FileResponse
 
 from backend.core.auth import require_ops_auth
 from backend.domain.models import (
@@ -43,11 +42,11 @@ def _resolve_lock_version(body_version: int | None, header_version: str | None) 
 
 
 @router.get("/desk", include_in_schema=False)
-async def desk_console(request: Request) -> FileResponse:
-    desk_path = request.app.state.runtime.settings.static_desk_path
-    if not desk_path.exists():
-        raise HTTPException(status_code=404, detail="static/desk.html not found")
-    return FileResponse(desk_path, media_type="text/html; charset=utf-8")
+async def desk_console() -> None:
+    raise HTTPException(
+        status_code=410,
+        detail="Legacy unauthenticated /desk console has been retired. Use the authenticated React ops console.",
+    )
 
 
 @router.get("/desk/queue")
