@@ -171,3 +171,31 @@ def test_eval_hooks_gated_and_isolated_per_api_key(monkeypatch) -> None:
     reopen = c_on.post("/api/eval/conversations", json={"awb": "DLVSAMPLE100000", "tms_api_key": "secret-key-aaa1"})
     assert reopen.status_code == 200
     assert reopen.json()["messages"] == []
+
+
+def test_eval_stop_is_scoped_per_tenant_on_shared_repo() -> None:
+    """When two tenants share Postgres (and the sandbox reuses the same synthetic phone),
+    Tenant A's STOP must persist for Tenant A without poisoning Tenant B.
+    """
+    from backend.pipeline.orchestrator import NDROrchestrator
+    from backend.store.repository import PilotRepository
+
+    shared_repo = PilotRepository()
+    mock_a = MockTMSTransport(seed_path=ROOT / "ndr_events.jsonl")
+    mock_b = MockTMSTransport(seed_path=ROOT / "ndr_events.jsonl")
+    orch_a = NDROrchestrator(repository=shared_repo, tms_client=TMSClient(transport=mock_a, outbox_store=shared_repo), tenant_scope="tenant_a_hash")
+    orch_b = NDROrchestrator(repository=shared_repo, tms_client=TMSClient(transport=mock_b, outbox_store=shared_repo), tenant_scope="tenant_b_hash")
+
+    raw_a = json.loads(_seed_line(0))
+    raw_b = json.loads(_seed_line(0))
+    raw_b["ndr_id"] = "NDRTENANTB001"
+    raw_b["awb"] = "DLVTENANTB001"
+
+    orch_a.ingest_polled_item(raw_a, line_no=1)
+    r_stop = asyncio.run(orch_a.handle_reply(ndr_id=raw_a["ndr_id"], message="STOP"))
+    assert r_stop["decision"] == "OPT_OUT_IMMEDIATE"
+
+    # Tenant B with the SAME raw phone MUST NOT be opted out!
+    orch_b.ingest_polled_item(raw_b, line_no=1)
+    rec_b = shared_repo.state_machine.get("NDRTENANTB001")
+    assert rec_b is not None and rec_b.opted_out is False

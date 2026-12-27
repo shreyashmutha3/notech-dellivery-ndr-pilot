@@ -38,13 +38,15 @@ class NDRPoller:
         quarantined = 0
         for idx, item in enumerate(raw_items, start=1):
             line_no = (self.current_page - 1) * size + idx
-            outcome = self.ingest_item(item, line_no)
+            outcome = await asyncio.to_thread(self.ingest_item, item, line_no)
             if outcome.get("quarantined"):
                 quarantined += 1
             elif outcome.get("is_new"):
                 ingested += 1
             else:
                 deduped += 1
+            # Yield control so P0/P1 eval & reply requests are never starved by backfill writes
+            await asyncio.sleep(0)
 
         self.pages_fetched += 1
         # Live sandbox uses next_page (null at end); mock also exposes next_page

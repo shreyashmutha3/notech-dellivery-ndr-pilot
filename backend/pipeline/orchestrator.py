@@ -5,6 +5,7 @@ guardrails -> playbooks -> rate-limited TMS write-back -> zero-PII telemetry.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -35,10 +36,22 @@ from backend.store.repository import PilotRepository
 
 
 class NDROrchestrator:
-    def __init__(self, *, repository: PilotRepository, tms_client: TMSClient) -> None:
+    def __init__(
+        self,
+        *,
+        repository: PilotRepository,
+        tms_client: TMSClient,
+        tenant_scope: str | None = None,
+    ) -> None:
         self.repo = repository
         self.tms_client = tms_client
+        self.tenant_scope = tenant_scope
         self._conv_locks: dict[str, asyncio.Lock] = {}
+
+    def _scope_phone_hash(self, phone_hash: str) -> str:
+        if not self.tenant_scope or not phone_hash:
+            return phone_hash
+        return hashlib.sha256(f"{self.tenant_scope}:{phone_hash}".encode("utf-8")).hexdigest()
 
     def _get_conv_lock(self, ndr_id: str) -> asyncio.Lock:
         lock = self._conv_locks.get(ndr_id)
@@ -53,6 +66,7 @@ class NDROrchestrator:
             self.repo.add_dlq(err)
             return {"accepted": False, "quarantined": True, "dlq": err.to_dict()}
         assert event is not None
+        event.phone_hash = self._scope_phone_hash(event.phone_hash)
         rec, is_new = self.repo.state_machine.upsert_event(event)
         if is_new:
             for tok in (event.customer_token, event.address_token):
@@ -95,6 +109,7 @@ class NDROrchestrator:
             self.repo.add_dlq(err)
             return {"quarantined": True, "is_new": False}
         assert event is not None
+        event.phone_hash = self._scope_phone_hash(event.phone_hash)
         rec, is_new = self.repo.state_machine.upsert_event(event)
         if is_new:
             for tok in (event.customer_token, event.address_token):

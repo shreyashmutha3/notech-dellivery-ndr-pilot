@@ -108,7 +108,11 @@ class EvalSessionManager:
                 max_retries=self.settings.tms_max_retries,
                 base_backoff_seconds=0.1,
             )
-            orch = NDROrchestrator(repository=repo, tms_client=tms_client)
+            orch = NDROrchestrator(
+                repository=repo,
+                tms_client=tms_client,
+                tenant_scope=kh,  # Scope opted_out_phones per API key so shared sandbox phones never bleed across tenants
+            )
             sess = _KeySession(key_hash=kh, repo=repo, tms_client=tms_client, orchestrator=orch)
             self._sessions[kh] = sess
             return sess
