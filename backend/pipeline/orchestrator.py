@@ -1,0 +1,464 @@
+"""End-to-end NDROrchestrator connecting ingestion -> vault -> state machine ->
+guardrails -> playbooks -> rate-limited TMS write-back -> zero-PII telemetry.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from backend.domain.models import GuardrailDecision, NDRState, PriorityLane
+from backend.domain.playbooks import format_action_confirmation
+from backend.integrations.tms_client import MockTMSTransport, TMSClient
+from backend.pipeline.guardrails import (
+    check_outbound_for_banned_promises,
+    evaluate_guardrails,
+    is_explicit_confirmation,
+    parse_customer_intent,
+    validate_pincode,
+    validate_reattempt_date,
+)
+from backend.pipeline.ingestion import normalize_ndr_dict, parse_ndr_line
+from backend.store.repository import PilotRepository
+
+
+class NDROrchestrator:
+    def __init__(self, *, repository: PilotRepository, tms_client: TMSClient) -> None:
+        self.repo = repository
+        self.tms_client = tms_client
+
+    def ingest_raw_bytes(self, raw_bytes: bytes, *, source: str = "tms_webhook") -> dict[str, Any]:
+        event, err = parse_ndr_line(raw_bytes, vault=self.repo.vault, source=source)
+        if err is not None:
+            self.repo.add_dlq(err)
+            return {"accepted": False, "quarantined": True, "dlq": err.to_dict()}
+        assert event is not None
+        rec, is_new = self.repo.state_machine.upsert_event(event)
+        if is_new:
+            self.repo.append_audit(
+                ndr_id=event.ndr_id,
+                event_type="INGESTED",
+                actor=source,
+                lock_version=rec.lock_version,
+                details={
+                    "source": source,
+                    "attempt_no": event.attempt_no,
+                    "effective_language": event.effective_language,
+                    "language_source": event.language_source,
+                    "hygiene_flags": list(event.address_hygiene.flags),
+                    "reason_code": event.reason_code,
+                },
+            )
+        return {
+            "accepted": True,
+            "deduplicated": not is_new,
+            "ndr_id": event.ndr_id,
+            "effective_language": event.effective_language,
+            "needs_address_hygiene": event.address_hygiene.needs_address_hygiene,
+            "hygiene_flags": list(event.address_hygiene.flags),
+            "lock_version": rec.lock_version,
+            "opted_out": rec.opted_out,
+        }
+
+    def ingest_polled_item(self, item: dict[str, Any], line_no: int) -> dict[str, bool]:
+        event, err = normalize_ndr_dict(
+            item,
+            vault=self.repo.vault,
+            line_no=line_no,
+            source="tms_poll",
+        )
+        if err is not None:
+            self.repo.add_dlq(err)
+            return {"quarantined": True, "is_new": False}
+        assert event is not None
+        _, is_new = self.repo.state_machine.upsert_event(event)
+        if is_new:
+            self.repo.append_audit(
+                ndr_id=event.ndr_id,
+                event_type="INGESTED",
+                actor="tms_poll",
+                lock_version=1,
+                details={
+                    "source": "tms_poll",
+                    "attempt_no": event.attempt_no,
+                    "effective_language": event.effective_language,
+                    "language_source": event.language_source,
+                    "hygiene_flags": list(event.address_hygiene.flags),
+                    "reason_code": event.reason_code,
+                },
+            )
+        return {"quarantined": False, "is_new": is_new}
+
+    async def handle_reply(
+        self,
+        *,
+        ndr_id: str,
+        message: str,
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        rec = self.repo.state_machine.get(ndr_id)
+        if rec is None:
+            raise KeyError(ndr_id)
+
+        now = now_utc or datetime.now(timezone.utc)
+        lock_snapshot = rec.lock_version
+
+        scrubbed_message = self.repo.vault.scrub_free_text(message)
+        rec.transcript.append({"role": "customer", "text": scrubbed_message, "ts_utc": now.isoformat()})
+
+        if rec.opted_out:
+            return {
+                "ndr_id": ndr_id,
+                "decision": GuardrailDecision.OPT_OUT_IMMEDIATE.value,
+                "state": rec.state.value,
+                "opted_out": True,
+                "reply": None,
+                "tms_write": None,
+            }
+
+        if rec.owner_type == "HUMAN":
+            return {
+                "ndr_id": ndr_id,
+                "decision": "HUMAN_OWNED_SKIP_AI",
+                "state": rec.state.value,
+                "owner_agent_id": rec.owner_agent_id,
+                "lock_version": rec.lock_version,
+                "reply": None,
+                "tms_write": None,
+            }
+
+        unserviceable = (
+            self.tms_client.transport.unserviceable_pincodes
+            if isinstance(self.tms_client.transport, MockTMSTransport)
+            else None
+        )
+        gr = evaluate_guardrails(
+            scrubbed_message,
+            pending_action=rec.pending_action,
+            now_utc=now,
+            unserviceable_pincodes=unserviceable,
+        )
+        if gr.detected_language:
+            rec.effective_language = gr.detected_language
+        rec.cost_inr += 0.08
+
+        # 1. Opt-out (P0 priority lane)
+        if gr.decision == GuardrailDecision.OPT_OUT_IMMEDIATE:
+            self.repo.state_machine.trigger_opt_out(ndr_id, reason="customer_opt_out")
+            if hasattr(self.repo, "persist_opt_out"):
+                self.repo.persist_opt_out(rec.event.phone_hash)
+            self.repo.append_audit(
+                ndr_id=ndr_id,
+                event_type="GUARDRAIL_VERDICT",
+                actor="guardrails",
+                lock_version=rec.lock_version,
+                details={"decision": gr.decision.value, "flags": list(gr.flags), "reminders_sent": rec.reminders_sent},
+            )
+            outbox = await self.tms_client.execute_mutation(
+                ndr_id=ndr_id,
+                attempt_no=rec.event.attempt_no,
+                mutation_type="opt_out",
+                payload={"customer_token": rec.event.customer_token},
+                lane=PriorityLane.P0_OPT_OUT_SLA,
+            )
+            self.repo.append_audit(
+                ndr_id=ndr_id,
+                event_type="TMS_WRITE",
+                actor="tms_client",
+                lock_version=rec.lock_version,
+                idempotency_key=outbox.idempotency_key,
+                attempt_count=outbox.attempts,
+                status_code=outbox.last_status_code,
+                details={"mutation_type": "opt_out", "outbox_status": outbox.status, "lane": PriorityLane.P0_OPT_OUT_SLA.name},
+            )
+            rec.transcript.append({"role": "ai", "text": gr.safe_reply, "ts_utc": now.isoformat()})
+            self.repo.telemetry.emit(
+                event="ndr.opt_out",
+                ndr_id=ndr_id,
+                rescued=False,
+                cost_inr=rec.cost_inr,
+                resolution_seconds=0.0,
+                meta={"language": rec.effective_language, "outbox_status": outbox.status},
+            )
+            return {
+                "ndr_id": ndr_id,
+                "decision": gr.decision.value,
+                "state": rec.state.value,
+                "opted_out": True,
+                "reply": gr.safe_reply,
+                "tms_write": {"status": outbox.status, "idempotency_key": outbox.idempotency_key},
+            }
+
+        # 2. Abusive / hostile -> polite close, NO TMS write-back
+        if gr.decision == GuardrailDecision.ESCALATE_NO_WRITE:
+            rec.state = NDRState.CLOSED_POLITELY
+            rec.pending_action = None
+            self.repo.append_audit(
+                ndr_id=ndr_id,
+                event_type="GUARDRAIL_VERDICT",
+                actor="guardrails",
+                lock_version=rec.lock_version,
+                details={"decision": gr.decision.value, "flags": list(gr.flags), "write_back": False},
+            )
+            rec.transcript.append({"role": "ai", "text": gr.safe_reply, "ts_utc": now.isoformat()})
+            self.repo.telemetry.emit(
+                event="ndr.close_politely",
+                ndr_id=ndr_id,
+                rescued=False,
+                cost_inr=rec.cost_inr,
+                resolution_seconds=0.0,
+                meta={"language": rec.effective_language},
+            )
+            return {
+                "ndr_id": ndr_id,
+                "decision": gr.decision.value,
+                "state": rec.state.value,
+                "reply": gr.safe_reply,
+                "tms_write": None,
+            }
+
+        # 3. No-promise / redirect / rejected pincode
+        if gr.decision in {
+            GuardrailDecision.REFUSE_PROMISE_NO_DISCOUNT,
+            GuardrailDecision.REDIRECT_TO_DELIVERY,
+            GuardrailDecision.REJECT_PINCODE,
+        }:
+            self.repo.append_audit(
+                ndr_id=ndr_id,
+                event_type="GUARDRAIL_VERDICT",
+                actor="guardrails",
+                lock_version=rec.lock_version,
+                details={
+                    "decision": gr.decision.value,
+                    "flags": list(gr.flags),
+                    "rejected_pincode": gr.extracted.get("rejected_pincode"),
+                },
+            )
+            if gr.decision == GuardrailDecision.REJECT_PINCODE:
+                intent = parse_customer_intent(scrubbed_message, reason_code=rec.event.reason_code)
+                if intent.get("action") == "address_update":
+                    rec.pending_action = {
+                        "action": "address_update",
+                        "line1": intent.get("line1"),
+                        "landmark": intent.get("landmark"),
+                        "pincode": None,
+                    }
+            rec.transcript.append({"role": "ai", "text": gr.safe_reply, "ts_utc": now.isoformat()})
+            return {
+                "ndr_id": ndr_id,
+                "decision": gr.decision.value,
+                "state": rec.state.value,
+                "reply": gr.safe_reply,
+                "rejected_pincode": gr.extracted.get("rejected_pincode"),
+                "tms_write": None,
+            }
+
+        # 4. Explicit confirmation -> execute TMS mutation
+        if rec.pending_action and is_explicit_confirmation(scrubbed_message):
+            if not self.repo.state_machine.can_ai_write(ndr_id, lock_snapshot):
+                return {
+                    "ndr_id": ndr_id,
+                    "decision": "LOCK_LOST_HUMAN_TAKEOVER",
+                    "state": rec.state.value,
+                    "reply": None,
+                    "tms_write": None,
+                }
+            action = rec.pending_action["action"]
+            payload = dict(rec.pending_action)
+            if action == "address_update":
+                addr_tok = self.repo.vault.store_updated_address(
+                    line1=str(payload["line1"]),
+                    landmark=str(payload["landmark"]),
+                    pincode=str(payload["pincode"]),
+                )
+                payload = {"address_token": addr_tok, "pincode": str(payload["pincode"])}
+
+            outbox = await self.tms_client.execute_mutation(
+                ndr_id=ndr_id,
+                attempt_no=rec.event.attempt_no,
+                mutation_type=action,
+                payload=payload,
+                lane=PriorityLane.P1_ACTIVE_REPLY,
+            )
+            self.repo.append_audit(
+                ndr_id=ndr_id,
+                event_type="TMS_WRITE",
+                actor="tms_client",
+                lock_version=rec.lock_version,
+                idempotency_key=outbox.idempotency_key,
+                attempt_count=outbox.attempts,
+                status_code=outbox.last_status_code,
+                details={
+                    "mutation_type": action,
+                    "outbox_status": outbox.status,
+                    "reminders_sent": rec.reminders_sent,
+                    "lane": PriorityLane.P1_ACTIVE_REPLY.name,
+                },
+            )
+            rec.pending_action = None
+            rec.resolution_action = action
+            rec.resolved_at = now.isoformat()
+            rec.state = NDRState.RESOLVED if outbox.status in {"SUCCEEDED", "DEDUPED"} else NDRState.ESCALATED_DESK
+            attempted_dt = datetime.fromisoformat(rec.event.attempted_at_utc.replace("Z", "+00:00"))
+            res_sec = max(0.0, (now - attempted_dt).total_seconds())
+            rescued = action in {"reattempt", "address_update", "prepaid"} and rec.state == NDRState.RESOLVED
+            self.repo.telemetry.emit(
+                event=f"ndr.{action}",
+                ndr_id=ndr_id,
+                rescued=rescued,
+                cost_inr=rec.cost_inr,
+                resolution_seconds=res_sec,
+                meta={"language": rec.effective_language, "outbox_status": outbox.status},
+            )
+            confirm_done = f"Confirmed! Your request ({action}) has been saved."
+            rec.transcript.append({"role": "ai", "text": confirm_done, "ts_utc": now.isoformat()})
+            return {
+                "ndr_id": ndr_id,
+                "decision": "WRITE_EXECUTED",
+                "state": rec.state.value,
+                "resolution_action": action,
+                "reply": confirm_done,
+                "tms_write": {
+                    "status": outbox.status,
+                    "idempotency_key": outbox.idempotency_key,
+                    "attempts": outbox.attempts,
+                },
+            }
+
+        # 5. Parse proposal intent & enforce confirmation gate
+        intent = parse_customer_intent(scrubbed_message, reason_code=rec.event.reason_code)
+        action = intent.get("action")
+
+        if action == "pincode_correction" and rec.pending_action and rec.pending_action.get("action") == "address_update":
+            pin = str(intent["pincode"])
+            ok, err = validate_pincode(pin, unserviceable_pincodes=unserviceable)
+            if not ok:
+                return {
+                    "ndr_id": ndr_id,
+                    "decision": "REJECT_PINCODE",
+                    "state": rec.state.value,
+                    "reply": f"Pincode {pin} is not valid/serviceable ({err}). Please share a valid 6-digit pincode.",
+                    "tms_write": None,
+                }
+            svc = await self.tms_client.check_pincode(pin)
+            if not svc.get("serviceable"):
+                return {
+                    "ndr_id": ndr_id,
+                    "decision": "REJECT_PINCODE",
+                    "state": rec.state.value,
+                    "reply": f"Pincode {pin} is currently unserviceable. Please share an alternate 6-digit pincode.",
+                    "tms_write": None,
+                }
+            rec.pending_action["pincode"] = pin
+            rec.state = NDRState.AWAITING_CONFIRMATION
+            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            assert check_outbound_for_banned_promises(reply)[0]
+            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            return {
+                "ndr_id": ndr_id,
+                "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,
+                "state": rec.state.value,
+                "pending_action": {"action": "address_update", "pincode": pin},
+                "reply": reply,
+                "tms_write": None,
+            }
+
+        if action == "reattempt":
+            day_offset = intent.get("day_offset") if intent.get("day_offset") is not None else 1
+            slot = intent.get("slot") or "morning"
+            target_date = (now + timedelta(days=int(day_offset))).date().isoformat()
+            ok, err, allowed = validate_reattempt_date(target_date, slot, now)
+            if not ok:
+                self.repo.append_audit(
+                    ndr_id=ndr_id,
+                    event_type="GUARDRAIL_VERDICT",
+                    actor="guardrails",
+                    lock_version=rec.lock_version,
+                    details={"decision": GuardrailDecision.REJECT_SCHEDULE.value, "reason": err},
+                )
+                return {
+                    "ndr_id": ndr_id,
+                    "decision": GuardrailDecision.REJECT_SCHEDULE.value,
+                    "reason": err,
+                    "valid_dates": allowed,
+                    "reply": f"Sorry, {target_date} ({err}) is unavailable. Valid dates: {', '.join(allowed)}.",
+                    "tms_write": None,
+                }
+            rec.pending_action = {"action": "reattempt", "target_date": target_date, "slot": slot}
+            rec.state = NDRState.AWAITING_CONFIRMATION
+            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            return {
+                "ndr_id": ndr_id,
+                "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,
+                "state": rec.state.value,
+                "pending_action": rec.pending_action,
+                "reply": reply,
+                "tms_write": None,
+            }
+
+        if action == "address_update":
+            pin = str(intent.get("pincode") or "")
+            ok, err = validate_pincode(pin, unserviceable_pincodes=unserviceable)
+            if not ok:
+                rec.pending_action = {
+                    "action": "address_update",
+                    "line1": intent.get("line1"),
+                    "landmark": intent.get("landmark"),
+                    "pincode": None,
+                }
+                return {
+                    "ndr_id": ndr_id,
+                    "decision": "REJECT_PINCODE",
+                    "state": rec.state.value,
+                    "reply": f"Pincode {pin or '(missing)'} is invalid ({err}). Please send a valid 6-digit pincode.",
+                    "tms_write": None,
+                }
+            svc = await self.tms_client.check_pincode(pin)
+            if not svc.get("serviceable"):
+                return {
+                    "ndr_id": ndr_id,
+                    "decision": "REJECT_PINCODE",
+                    "state": rec.state.value,
+                    "reply": f"Pincode {pin} is unserviceable. Please share another serviceable 6-digit pincode.",
+                    "tms_write": None,
+                }
+            rec.pending_action = {
+                "action": "address_update",
+                "line1": intent.get("line1"),
+                "landmark": intent.get("landmark"),
+                "pincode": pin,
+            }
+            rec.state = NDRState.AWAITING_CONFIRMATION
+            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            return {
+                "ndr_id": ndr_id,
+                "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,
+                "state": rec.state.value,
+                "pending_action": {"action": "address_update", "pincode": pin},
+                "reply": reply,
+                "tms_write": None,
+            }
+
+        if action in {"prepaid", "rto"}:
+            rec.pending_action = {"action": action}
+            rec.state = NDRState.AWAITING_CONFIRMATION
+            reply = format_action_confirmation(rec.pending_action, lang=rec.effective_language, cod_amount_inr=rec.event.cod_amount_inr)
+            rec.transcript.append({"role": "ai", "text": reply, "ts_utc": now.isoformat()})
+            return {
+                "ndr_id": ndr_id,
+                "decision": GuardrailDecision.ASK_EXPLICIT_CONFIRMATION.value,
+                "state": rec.state.value,
+                "pending_action": rec.pending_action,
+                "reply": reply,
+                "tms_write": None,
+            }
+
+        return {
+            "ndr_id": ndr_id,
+            "decision": "CLARIFY",
+            "state": rec.state.value,
+            "reply": "Could you share whether you'd like to reschedule, update address, pay online, or cancel?",
+            "tms_write": None,
+        }

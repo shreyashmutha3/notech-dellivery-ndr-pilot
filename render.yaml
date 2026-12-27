@@ -1,0 +1,30 @@
+services:
+  - type: web
+    name: notech-dellivery-ndr-pilot
+    runtime: python
+    plan: starter
+    buildCommand: pip install --no-cache-dir -r requirements.txt && npm --prefix frontend ci && npm --prefix frontend run build
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: DB_BACKEND
+        value: sqlite
+      - key: SQLITE_DB_PATH
+        value: data/ndr_pilot.db
+      - key: ENABLE_BACKGROUND_POLLER
+        value: "true"
+      - key: POLL_INTERVAL_SECONDS
+        value: "5.0"
+      - key: DND_QUIET_HOURS_ENABLED
+        value: "false"
+      - key: AI_ORCHESTRATOR_ENABLED
+        value: "false"
+      - key: CORS_ORIGINS
+        value: "http://localhost:5173,http://127.0.0.1:5173"
+      # Populate secrets in Render Dashboard (never commit real keys):
+      # - TMS_BASE_URL
+      # - TMS_API_KEY
+      # - TMS_PATH_NDR_FEED / TMS_PATH_PINCODE / TMS_PATH_REATTEMPT / TMS_PATH_ADDRESS_UPDATE / TMS_PATH_PREPAID / TMS_PATH_RTO / TMS_PATH_OPT_OUT
+      # - REDIS_URL (optional managed Upstash Redis for multi-worker rate limiting)
