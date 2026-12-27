@@ -102,7 +102,7 @@ class PilotRepository:
             self._reversal_keys[idem_key] = dict(payload)
 
     def save_outbox(self, entry: OutboxEntry) -> None:
-        """Persist intended write state (scrubbed of raw PII) BEFORE sending to TMS."""
+        """Persist intended write state (scrubbed payload + encrypted wire payload) BEFORE sending."""
         safe_payload = _scrub_audit_value(entry.payload)
         safe_entry = OutboxEntry(
             idempotency_key=entry.idempotency_key,
@@ -111,6 +111,8 @@ class PilotRepository:
             mutation_type=entry.mutation_type,
             payload=safe_payload,
             lane=entry.lane,
+            awb=entry.awb,
+            wire_payload_encrypted=entry.wire_payload_encrypted,
             status=entry.status,
             attempts=entry.attempts,
             last_status_code=entry.last_status_code,
@@ -128,3 +130,7 @@ class PilotRepository:
     def list_outbox(self) -> list[OutboxEntry]:
         with self._audit_lock:
             return list(self._outbox_records.values())
+
+    def list_pending_outbox(self) -> list[OutboxEntry]:
+        with self._audit_lock:
+            return [e for e in self._outbox_records.values() if e.status == "PENDING"]

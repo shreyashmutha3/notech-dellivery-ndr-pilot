@@ -168,7 +168,9 @@ class OutboxEntry:
     mutation_type: str
     payload: dict[str, Any]
     lane: PriorityLane
-    status: str = "PENDING"  # PENDING | SUCCEEDED | DEDUPED | DEAD_LETTER
+    awb: str = ""
+    wire_payload_encrypted: str | None = None
+    status: str = "PENDING"  # PENDING | SUCCEEDED | DEDUPED | VERIFIED_AFTER_READ | DEAD_LETTER
     attempts: int = 0
     last_status_code: int | None = None
     last_error: str | None = None
@@ -264,3 +266,25 @@ class ReversalFlagRequest(BaseModel):
 class PIIRevealRequest(BaseModel):
     agent_id: str = Field(..., min_length=1, max_length=64)
     reason: str = Field(..., min_length=3, max_length=240)
+
+
+class EvalCreateConversationRequest(BaseModel):
+    awb: str = Field(..., min_length=3, max_length=64)
+    tms_api_key: str = Field(..., min_length=4, max_length=256)
+
+
+class EvalSendMessageRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2000)
+
+
+class EvalMessage(BaseModel):
+    text: str
+
+
+class EvalConversationResponse(BaseModel):
+    conversation_id: str
+    messages: list[EvalMessage]
+
+
+class EvalTurnResponse(BaseModel):
+    messages: list[EvalMessage]

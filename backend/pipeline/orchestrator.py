@@ -95,6 +95,7 @@ class NDROrchestrator:
         ndr_id: str,
         message: str,
         now_utc: datetime | None = None,
+        verify_after_write: bool = False,
     ) -> dict[str, Any]:
         rec = self.repo.state_machine.get(ndr_id)
         if rec is None:
@@ -168,6 +169,7 @@ class NDROrchestrator:
                 payload={},  # Live sandbox POST /v1/shipments/{awb}/opt-out expects {}
                 awb=rec.event.awb,
                 lane=PriorityLane.P0_OPT_OUT_SLA,
+                verify_after_write=verify_after_write,
             )
             self.repo.append_audit(
                 ndr_id=ndr_id,
@@ -315,6 +317,7 @@ class NDROrchestrator:
                 audit_payload=audit_payload,
                 awb=rec.event.awb,
                 lane=PriorityLane.P1_ACTIVE_REPLY,
+                verify_after_write=verify_after_write,
             )
             self.repo.append_audit(
                 ndr_id=ndr_id,
@@ -350,8 +353,42 @@ class NDROrchestrator:
                 resolution_seconds=res_sec,
                 meta={"language": rec.effective_language, "outbox_status": outbox.status},
             )
-            confirm_done = f"Confirmed! Your request ({action}) has been saved."
-            rec.transcript.append({"role": "ai", "text": confirm_done, "ts_utc": now.isoformat()})
+            if action == "prepaid" and rec.state == NDRState.RESOLVED:
+                link = (outbox.response or {}).get("payment_link")
+                lang = rec.effective_language
+                if lang == "hi":
+                    confirm_done = (
+                        f"धन्यवाद! आपका ऑनलाइन भुगतान लिंक तैयार है: {link} — भुगतान अभी लंबित (pending) है।"
+                        if link
+                        else "धन्यवाद! ऑनलाइन भुगतान लिंक भेजा गया है — भुगतान अभी लंबित (pending) है।"
+                    )
+                elif lang == "hinglish":
+                    confirm_done = (
+                        f"Thank you! Aapka online payment link ready hai: {link} — payment abhi pending hai."
+                        if link
+                        else "Thank you! Online payment link bhej diya gaya hai — payment abhi pending hai."
+                    )
+                elif lang == "ta":
+                    confirm_done = (
+                        f"நன்றி! உங்கள் ஆன்லைன் கட்டண இணைப்பு தயார்: {link} — கட்டணம் இன்னும் நிலுவையில் (pending) உள்ளது."
+                        if link
+                        else "நன்றி! ஆன்லைன் கட்டண இணைப்பு அனுப்பப்பட்டது — கட்டணம் நிலுவையில் (pending) உள்ளது."
+                    )
+                else:
+                    confirm_done = (
+                        f"Done! Here is your online payment link: {link}. Your payment is currently pending."
+                        if link
+                        else "Done! Your online payment link has been generated. Your payment is currently pending."
+                    )
+            else:
+                confirm_done = f"Confirmed! Your request ({action}) has been saved."
+            rec.transcript.append(
+                {
+                    "role": "ai",
+                    "text": self.repo.vault.scrub_free_text(confirm_done, redact_addresses=True, redact_pincodes=True),
+                    "ts_utc": now.isoformat(),
+                }
+            )
             return {
                 "ndr_id": ndr_id,
                 "decision": "WRITE_EXECUTED",
@@ -362,6 +399,8 @@ class NDROrchestrator:
                     "status": outbox.status,
                     "idempotency_key": outbox.idempotency_key,
                     "attempts": outbox.attempts,
+                    "read_back_verified": bool((outbox.response or {}).get("read_back_verified")),
+                    "payment_link": (outbox.response or {}).get("payment_link"),
                 },
             }
 

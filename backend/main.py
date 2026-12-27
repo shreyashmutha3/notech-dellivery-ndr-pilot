@@ -11,8 +11,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.api import routes_desk, routes_health, routes_ndr, routes_webhooks
+from backend.api import routes_desk, routes_eval, routes_health, routes_ndr, routes_webhooks
 from backend.core.config import Settings
+from backend.core.crypto import OutboxCipher
 from backend.integrations.poller import NDRPoller
 from backend.integrations.rate_limiter import TokenBucketRateLimiter
 from backend.integrations.tms_client import (
@@ -56,10 +57,12 @@ class PilotRuntime:
             transport=transport,
             rate_limiter=rate_limiter,
             outbox_store=self.repo,
+            outbox_cipher=OutboxCipher(settings.outbox_encryption_key),
             max_retries=settings.tms_max_retries,
             base_backoff_seconds=settings.tms_base_backoff_seconds,
         )
         self.orchestrator = NDROrchestrator(repository=self.repo, tms_client=self.tms_client)
+        self.eval_manager = routes_eval.EvalSessionManager(settings=settings)
         self.poller = NDRPoller(
             tms_client=self.tms_client,
             ingest_item=self.orchestrator.ingest_polled_item,
@@ -126,6 +129,7 @@ def create_app(*, enable_poller: bool | None = None, seed_path: Path | None = No
     app.include_router(routes_webhooks.router)
     app.include_router(routes_ndr.router)
     app.include_router(routes_desk.router)
+    app.include_router(routes_eval.router)
 
     # Serve compiled React frontend (frontend/dist) at "/" when built — single-service deploy!
     dist_dir = settings.frontend_dist_path

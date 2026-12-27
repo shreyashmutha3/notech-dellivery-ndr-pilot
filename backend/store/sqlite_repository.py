@@ -98,9 +98,11 @@ class SQLitePilotRepository(PilotRepository):
                 CREATE TABLE IF NOT EXISTS tms_outbox (
                     idempotency_key TEXT PRIMARY KEY,
                     ndr_id TEXT NOT NULL,
+                    awb TEXT NOT NULL DEFAULT '',
                     attempt_no INTEGER NOT NULL,
                     mutation_type TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
+                    wire_payload_encrypted TEXT,
                     lane INTEGER NOT NULL,
                     status TEXT NOT NULL,
                     attempts INTEGER NOT NULL,
@@ -111,6 +113,12 @@ class SQLitePilotRepository(PilotRepository):
                 );
                 """
             )
+            # Safe additive migration for pre-existing local SQLite databases
+            cols = {r["name"] for r in cur.execute("PRAGMA table_info(tms_outbox)").fetchall()}
+            if "awb" not in cols:
+                cur.execute("ALTER TABLE tms_outbox ADD COLUMN awb TEXT NOT NULL DEFAULT ''")
+            if "wire_payload_encrypted" not in cols:
+                cur.execute("ALTER TABLE tms_outbox ADD COLUMN wire_payload_encrypted TEXT")
             self._conn.commit()
 
     def _hydrate_memory_caches(self) -> None:
@@ -309,25 +317,28 @@ class SQLitePilotRepository(PilotRepository):
             self._conn.commit()
 
     def save_outbox(self, entry: OutboxEntry) -> None:
-        """Persist intended TMS write (zero raw PII) BEFORE and after every send attempt."""
+        """Persist intended TMS write (zero raw PII in payload_json; encrypted wire copy) BEFORE send."""
         safe_payload = _scrub_audit_value(entry.payload)
         safe_response = _scrub_audit_value(entry.response) if entry.response is not None else None
         with self._db_lock:
             self._conn.execute(
                 "INSERT INTO tms_outbox "
-                "(idempotency_key, ndr_id, attempt_no, mutation_type, payload_json, lane, status, attempts, "
-                "last_status_code, last_error, response_json, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "(idempotency_key, ndr_id, awb, attempt_no, mutation_type, payload_json, wire_payload_encrypted, "
+                "lane, status, attempts, last_status_code, last_error, response_json, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(idempotency_key) DO UPDATE SET "
+                "awb=excluded.awb, wire_payload_encrypted=excluded.wire_payload_encrypted, "
                 "status=excluded.status, attempts=excluded.attempts, "
                 "last_status_code=excluded.last_status_code, last_error=excluded.last_error, "
                 "response_json=excluded.response_json, updated_at=excluded.updated_at",
                 (
                     entry.idempotency_key,
                     entry.ndr_id,
+                    entry.awb,
                     entry.attempt_no,
                     entry.mutation_type,
                     json.dumps(safe_payload, ensure_ascii=False),
+                    entry.wire_payload_encrypted,
                     int(entry.lane),
                     entry.status,
                     entry.attempts,
@@ -343,9 +354,11 @@ class SQLitePilotRepository(PilotRepository):
         return OutboxEntry(
             idempotency_key=r["idempotency_key"],
             ndr_id=r["ndr_id"],
+            awb=r["awb"] or "",
             attempt_no=int(r["attempt_no"]),
             mutation_type=r["mutation_type"],
             payload=json.loads(r["payload_json"]),
+            wire_payload_encrypted=r["wire_payload_encrypted"],
             lane=PriorityLane(int(r["lane"])),
             status=r["status"],
             attempts=int(r["attempts"]),
@@ -366,6 +379,13 @@ class SQLitePilotRepository(PilotRepository):
     def list_outbox(self) -> list[OutboxEntry]:
         with self._db_lock:
             rows = self._conn.execute("SELECT * FROM tms_outbox ORDER BY updated_at ASC").fetchall()
+            return [self._row_to_outbox(r) for r in rows]
+
+    def list_pending_outbox(self) -> list[OutboxEntry]:
+        with self._db_lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tms_outbox WHERE status = 'PENDING' ORDER BY updated_at ASC"
+            ).fetchall()
             return [self._row_to_outbox(r) for r in rows]
 
     def close(self) -> None:

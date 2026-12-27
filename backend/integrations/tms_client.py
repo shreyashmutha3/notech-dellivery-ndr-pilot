@@ -34,6 +34,7 @@ try:
 except ImportError:  # pragma: no cover
     httpx = None  # type: ignore[assignment]
 
+from backend.core.crypto import OutboxCipher
 from backend.domain.models import OutboxEntry, PriorityLane
 from backend.integrations.rate_limiter import TokenBucketRateLimiter
 
@@ -102,48 +103,63 @@ def build_idempotency_key(
     return f"ndr-{ndr_id}-a{attempt_no}-{mutation_type}-r{revision}-{h8}"
 
 
+def _norm(val: Any) -> str:
+    return str(val or "").strip().lower()
+
+
 def _is_mutation_present_on_shipment(
     shipment: dict[str, Any] | None,
     mutation_type: str,
     payload: dict[str, Any],
 ) -> bool:
-    """Read-back predicate after timeout/5xx: return True iff change is already applied on TMS."""
+    """Exact-value read-back predicate after timeout/5xx (never matches status alone)."""
     if not isinstance(shipment, dict):
         return False
 
-    blob = json.dumps(shipment, ensure_ascii=False).lower()
     timeline = shipment.get("timeline") or []
-    tl_text = json.dumps(timeline, ensure_ascii=False).lower()
 
     if mutation_type == "reattempt":
-        target_date = str(payload.get("date") or payload.get("target_date") or "").lower()
-        slot = str(payload.get("slot") or "").lower()
-        if not target_date or not slot:
+        want_date = _norm(payload.get("date") or payload.get("target_date"))
+        want_slot = _norm(payload.get("slot"))
+        if not want_date or not want_slot:
             return False
-        for ev in timeline:
-            ev_s = json.dumps(ev, ensure_ascii=False).lower()
-            if "reattempt" in ev_s and target_date in ev_s and slot in ev_s:
-                return True
-        return target_date in blob and slot in blob and "reattempt" in blob
-
-    if mutation_type == "address_update":
-        pin = str(payload.get("pincode") or "").lower()
-        landmark = str(payload.get("landmark") or "").lower()
-        if pin and pin in blob and (not landmark or landmark in blob) and "address" in tl_text:
-            return True
+        nxt = shipment.get("next_attempt")
+        if isinstance(nxt, dict):
+            return _norm(nxt.get("date")) == want_date and _norm(nxt.get("slot")) == want_slot
         return False
 
+    if mutation_type == "address_update":
+        addr = shipment.get("address")
+        if not isinstance(addr, dict):
+            return False
+        for field in ("line1", "landmark", "city", "pincode"):
+            want = _norm(payload.get(field))
+            if want and _norm(addr.get(field)) != want:
+                return False
+        return bool(payload.get("pincode") and _norm(addr.get("pincode")) == _norm(payload.get("pincode")))
+
     if mutation_type == "prepaid":
-        pm = str(shipment.get("payment_mode") or "").lower()
-        return "prepaid" in pm or bool(shipment.get("payment_link")) or ("payment" in tl_text and "prepaid" in tl_text)
+        want_mode = _norm(payload.get("mode") or "prepaid")
+        actual_mode = _norm(shipment.get("payment_mode"))
+        if want_mode == "prepaid":
+            return actual_mode in {"prepaid", "prepaid_pending"}
+        return actual_mode == want_mode
 
     if mutation_type == "rto":
-        st = str(shipment.get("status") or "").lower()
-        return "rto" in st or "rto" in tl_text
+        actual_status = _norm(shipment.get("status"))
+        if "rto" not in actual_status:
+            return False
+        want_reason = _norm(payload.get("reason"))
+        if want_reason and timeline:
+            return any(
+                "rto" in _norm(ev.get("event")) and want_reason in _norm(ev.get("detail") or ev.get("reason") or "")
+                for ev in timeline
+                if isinstance(ev, dict)
+            )
+        return True
 
     if mutation_type == "opt_out":
-        opted = bool(shipment.get("opted_out") or (shipment.get("customer") or {}).get("opted_out"))
-        return opted or "opt_out" in tl_text or "opt-out" in tl_text or "opted_out" in tl_text
+        return shipment.get("opted_out") is True
 
     return False
 
@@ -151,6 +167,7 @@ def _is_mutation_present_on_shipment(
 class OutboxStore(Protocol):
     def save_outbox(self, entry: OutboxEntry) -> None: ...
     def get_outbox(self, idempotency_key: str) -> OutboxEntry | None: ...
+    def list_pending_outbox(self) -> list[OutboxEntry]: ...
 
 
 class TMSTransport(Protocol):
@@ -316,18 +333,28 @@ class MockTMSTransport:
     def _apply_to_shipment(self, target_awb: str, mutation_type: str, payload: dict[str, Any]) -> None:
         ship = self._shipments.setdefault(
             target_awb,
-            {"awb": target_awb, "status": "open", "payment_mode": "COD", "opted_out": False, "address": {}, "timeline": []},
+            {"awb": target_awb, "status": "open", "payment_mode": "COD", "opted_out": False, "address": {}, "next_attempt": None, "payment_link": None, "timeline": []},
         )
-        ship["timeline"].append({"event": mutation_type, "payload": dict(payload), "ts": datetime.now(timezone.utc).isoformat()})
+        detail = str(payload.get("reason") or payload.get("note") or "")
+        event_name = {
+            "reattempt": "REATTEMPT_SCHEDULED",
+            "address_update": "ADDRESS_UPDATED",
+            "prepaid": "PAYMENT_LINK_SENT",
+            "rto": "RTO_CONFIRMED",
+            "opt_out": "CUSTOMER_OPTED_OUT",
+        }.get(mutation_type, mutation_type.upper())
+        ship["timeline"].append({"event": event_name, "detail": detail, "ts": datetime.now(timezone.utc).isoformat()})
         if mutation_type == "reattempt":
-            ship["status"] = "reattempt_scheduled"
+            ship["status"] = "REATTEMPT_SCHEDULED"
+            ship["next_attempt"] = {"date": payload.get("date") or payload.get("target_date"), "slot": payload.get("slot")}
         elif mutation_type == "address_update":
             ship["address"] = dict(payload)
-            ship["status"] = "address_updated"
         elif mutation_type == "prepaid":
-            ship["payment_mode"] = "prepaid"
+            ship["payment_mode"] = "PREPAID_PENDING"
+            ship["payment_link"] = f"https://pay.dellivery.example/{target_awb}"
         elif mutation_type == "rto":
-            ship["status"] = "rto_initiated"
+            ship["status"] = "RTO_CONFIRMED"
+            ship["next_attempt"] = None
         elif mutation_type == "opt_out":
             ship["opted_out"] = True
 
@@ -373,6 +400,17 @@ class MockTMSTransport:
             "idempotency_key": idempotency_key,
             "deduplicated": False,
         }
+        ship_after = self._shipments.get(target_awb) or {}
+        if mutation_type == "prepaid":
+            body["payment_mode"] = "PREPAID_PENDING"
+            body["payment_link"] = ship_after.get("payment_link")
+        elif mutation_type == "reattempt":
+            body["status"] = ship_after.get("status")
+            body["next_attempt"] = ship_after.get("next_attempt")
+        elif mutation_type == "rto":
+            body["status"] = ship_after.get("status")
+        elif mutation_type == "opt_out":
+            body["opted_out"] = ship_after.get("opted_out")
         self._seen_keys[idempotency_key] = (200, body)
         self.applied_mutations.append(
             {
@@ -523,6 +561,7 @@ class TMSClient:
         rate_limiter: TokenBucketRateLimiter | None = None,
         circuit_breaker: CircuitBreaker | None = None,
         outbox_store: OutboxStore | None = None,
+        outbox_cipher: OutboxCipher | None = None,
         max_retries: int = 4,
         base_backoff_seconds: float = 0.05,
         seed_path: str | Path | None = None,
@@ -543,6 +582,7 @@ class TMSClient:
         )
         self.circuit_breaker = circuit_breaker or CircuitBreaker()
         self.outbox_store = outbox_store
+        self.outbox_cipher = outbox_cipher or OutboxCipher()
         self.max_retries = max_retries
         self.base_backoff_seconds = base_backoff_seconds
         self.outbox: dict[str, OutboxEntry] = {}
@@ -644,23 +684,25 @@ class TMSClient:
         lane: PriorityLane = PriorityLane.P1_ACTIVE_REPLY,
         revision: int = 1,
         audit_payload: dict[str, Any] | None = None,
+        verify_after_write: bool = False,
+        existing_entry: OutboxEntry | None = None,
     ) -> OutboxEntry:
-        """Persist intended write in outbox BEFORE sending. After timeout or 5xx,
-        read the shipment (GET /v1/shipments/{awb}) and retry ONLY if change is absent.
-
-        Note: `audit_payload` allows storing redacted metadata in the persistent outbox
-        while sending rehydrated `payload` (e.g., real line1/landmark/city) strictly on the wire.
+        """Persist intended write (with encrypted wire payload) in outbox BEFORE sending.
+        After timeout or 5xx, read shipment and compare EXACT values before retrying.
         """
         target_awb = awb or ndr_id
-        # Idempotency key hashes canonical wire payload (deterministic across retries)
-        idem_key = build_idempotency_key(
-            ndr_id=ndr_id,
-            attempt_no=attempt_no,
-            mutation_type=mutation_type,
-            payload=payload,
-            revision=revision,
+        idem_key = (
+            existing_entry.idempotency_key
+            if existing_entry is not None
+            else build_idempotency_key(
+                ndr_id=ndr_id,
+                attempt_no=attempt_no,
+                mutation_type=mutation_type,
+                payload=payload,
+                revision=revision,
+            )
         )
-        stored_existing = self.outbox.get(idem_key) or (
+        stored_existing = existing_entry or self.outbox.get(idem_key) or (
             self.outbox_store.get_outbox(idem_key) if self.outbox_store is not None else None
         )
         if stored_existing and stored_existing.status in {"SUCCEEDED", "DEDUPED", "VERIFIED_AFTER_READ"}:
@@ -668,6 +710,7 @@ class TMSClient:
             return stored_existing
 
         safe_outbox_payload = dict(audit_payload if audit_payload is not None else payload)
+        encrypted_wire = self.outbox_cipher.encrypt_payload(payload)
         entry = stored_existing or OutboxEntry(
             idempotency_key=idem_key,
             ndr_id=ndr_id,
@@ -675,10 +718,31 @@ class TMSClient:
             mutation_type=mutation_type,
             payload=safe_outbox_payload,
             lane=lane,
+            awb=target_awb,
+            wire_payload_encrypted=encrypted_wire,
             status="PENDING",
         )
+        if not entry.awb:
+            entry.awb = target_awb
+        if not entry.wire_payload_encrypted:
+            entry.wire_payload_encrypted = encrypted_wire
         # ALWAYS persist BEFORE first network send!
         self._persist_outbox(entry)
+
+        # If resuming a previously attempted PENDING entry after restart, read shipment FIRST!
+        if entry.attempts > 0:
+            try:
+                shipment = await self.get_shipment(target_awb, lane=PriorityLane.P0_OPT_OUT_SLA)
+                self.read_back_verifications += 1
+                if _is_mutation_present_on_shipment(shipment, mutation_type, payload):
+                    entry.status = "VERIFIED_AFTER_READ"
+                    entry.last_error = None
+                    entry.response = {"verified_via_read": True, "awb": target_awb}
+                    entry.updated_at = datetime.now(timezone.utc).isoformat()
+                    self._persist_outbox(entry)
+                    return entry
+            except Exception:
+                pass
 
         for attempt in range(self.max_retries + 1):
             if not self.circuit_breaker.allow_request() and lane != PriorityLane.P0_OPT_OUT_SLA:
@@ -720,6 +784,16 @@ class TMSClient:
 
             if 200 <= status_code < 300:
                 self.circuit_breaker.record_success()
+                if verify_after_write:
+                    try:
+                        shipment = await self.get_shipment(target_awb, lane=PriorityLane.P0_OPT_OUT_SLA)
+                        self.read_back_verifications += 1
+                        entry.response = {
+                            **body,
+                            "read_back_verified": _is_mutation_present_on_shipment(shipment, mutation_type, payload),
+                        }
+                    except Exception:
+                        entry.response = {**body, "read_back_verified": False}
                 entry.status = "DEDUPED" if body.get("deduplicated") else "SUCCEEDED"
                 self._persist_outbox(entry)
                 return entry
@@ -745,7 +819,7 @@ class TMSClient:
                     await asyncio.sleep(delay + random.uniform(0.0, min(0.05, delay * 0.25)))
                 continue
 
-            # Timeout or 5xx: READ SHIPMENT FIRST; retry ONLY if the change is absent!
+            # Timeout or 5xx: READ SHIPMENT FIRST and compare exact values; retry ONLY if absent!
             if timed_out_or_5xx:
                 self.circuit_breaker.record_failure()
                 try:
@@ -771,3 +845,29 @@ class TMSClient:
         entry.status = "DEAD_LETTER"
         self._persist_outbox(entry)
         return entry
+
+    async def drain_pending_outbox(self) -> list[OutboxEntry]:
+        """Resume all PENDING outbox rows after restart by decrypting wire_payload_encrypted."""
+        if self.outbox_store is None:
+            return []
+        pending = self.outbox_store.list_pending_outbox()
+        results: list[OutboxEntry] = []
+        for entry in pending:
+            if not entry.wire_payload_encrypted:
+                entry.status = "DEAD_LETTER"
+                entry.last_error = "MISSING_ENCRYPTED_WIRE_PAYLOAD"
+                self._persist_outbox(entry)
+                results.append(entry)
+                continue
+            wire_payload = self.outbox_cipher.decrypt_payload(entry.wire_payload_encrypted)
+            res = await self.execute_mutation(
+                ndr_id=entry.ndr_id,
+                attempt_no=entry.attempt_no,
+                mutation_type=entry.mutation_type,
+                payload=wire_payload,
+                awb=entry.awb or entry.ndr_id,
+                lane=entry.lane,
+                existing_entry=entry,
+            )
+            results.append(res)
+        return results

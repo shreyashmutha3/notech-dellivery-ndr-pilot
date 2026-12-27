@@ -45,6 +45,9 @@ class Settings:
     ollama_num_predict: int = 96
     ollama_keep_alive: str = "10m"
 
+    enable_eval_hooks: bool = False
+    outbox_encryption_key: str = ""
+
     static_desk_path: Path = BASE_DIR / "static" / "desk.html"
     frontend_dist_path: Path = BASE_DIR / "frontend" / "dist"
     cors_origins: tuple[str, ...] = ("http://localhost:5173", "http://127.0.0.1:5173")
@@ -99,6 +102,8 @@ class Settings:
             ollama_timeout_ms=int(os.getenv("OLLAMA_TIMEOUT_MS", "400")),
             ollama_num_predict=int(os.getenv("OLLAMA_NUM_PREDICT", "96")),
             ollama_keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "10m").strip(),
+            enable_eval_hooks=_as_bool(os.getenv("ENABLE_EVAL_HOOKS"), default=False),
+            outbox_encryption_key=os.getenv("OUTBOX_ENCRYPTION_KEY", "").strip(),
             cors_origins=tuple(
                 o.strip()
                 for o in os.getenv(
