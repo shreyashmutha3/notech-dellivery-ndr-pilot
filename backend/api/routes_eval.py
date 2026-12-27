@@ -67,8 +67,9 @@ class _EvalConversationRef:
 class EvalSessionManager:
     """Maintains strictly isolated per-API-key client, limiter, cache, outbox, and repo."""
 
-    def __init__(self, *, settings: Any) -> None:
+    def __init__(self, *, settings: Any, shared_repo: PilotRepository | None = None) -> None:
         self.settings = settings
+        self.shared_repo = shared_repo
         self._lock = threading.RLock()
         self._sessions: dict[str, _KeySession] = {}
         self._conversations: dict[str, _EvalConversationRef] = {}
@@ -85,7 +86,7 @@ class EvalSessionManager:
             if existing is not None:
                 return existing
 
-            repo = PilotRepository()
+            repo = self.shared_repo if self.shared_repo is not None else PilotRepository()
             limiter = TokenBucketRateLimiter(
                 requests_per_minute=self.settings.tms_rate_cap_rpm,
                 burst=self.settings.tms_rate_burst,
@@ -112,7 +113,15 @@ class EvalSessionManager:
             self._sessions[kh] = sess
             return sess
 
-    def register_conversation(self, *, key_hash: str, ndr_id: str, awb: str) -> str:
+    def register_conversation(
+        self,
+        *,
+        key_hash: str,
+        ndr_id: str,
+        awb: str,
+        base_url: str = "",
+        api_key: str | None = None,
+    ) -> str:
         conv_id = f"eval_{uuid.uuid4().hex[:16]}"
         with self._lock:
             self._conversations[conv_id] = _EvalConversationRef(
@@ -121,15 +130,41 @@ class EvalSessionManager:
                 ndr_id=ndr_id,
                 awb=awb,
             )
+        if self.shared_repo is not None:
+            self.shared_repo.save_eval_conversation(
+                conversation_id=conv_id,
+                key_hash=key_hash,
+                ndr_id=ndr_id,
+                awb=awb,
+                base_url=base_url,
+                api_key=api_key,
+            )
         return conv_id
 
     def get_conversation(self, conversation_id: str) -> tuple[_KeySession, _EvalConversationRef]:
         with self._lock:
             ref = self._conversations.get(conversation_id)
-            if ref is None:
-                raise KeyError(conversation_id)
-            sess = self._sessions[ref.key_hash]
-            return sess, ref
+            if ref is not None:
+                return self._sessions[ref.key_hash], ref
+
+        # Transparently restore in-flight conversation across restarts when backed by Postgres
+        if self.shared_repo is not None:
+            saved = self.shared_repo.get_eval_conversation(conversation_id)
+            if saved is not None and saved.get("api_key"):
+                sess = self.get_or_create_session(
+                    str(saved["api_key"]),
+                    base_url_override=saved.get("base_url") or None,
+                )
+                ref = _EvalConversationRef(
+                    conversation_id=saved["conversation_id"],
+                    key_hash=saved["key_hash"],
+                    ndr_id=saved["ndr_id"],
+                    awb=saved["awb"],
+                )
+                with self._lock:
+                    self._conversations[conversation_id] = ref
+                return sess, ref
+        raise KeyError(conversation_id)
 
 
 def _require_enabled(request: Request) -> None:
@@ -177,8 +212,16 @@ async def create_eval_conversation(
     rec = sess.repo.state_machine.get(ndr_id)
     assert rec is not None
     now = datetime.now(timezone.utc)
-    conv_id = manager.register_conversation(key_hash=sess.key_hash, ndr_id=ndr_id, awb=body.awb)
+    conv_base_url = (manager.settings.tms_base_url or DEFAULT_SANDBOX_BASE_URL).rstrip("/")
+    conv_id = manager.register_conversation(
+        key_hash=sess.key_hash,
+        ndr_id=ndr_id,
+        awb=body.awb,
+        base_url=conv_base_url,
+        api_key=body.tms_api_key,
+    )
     if rec.opted_out:
+        sess.repo.save_record_state(rec)
         # Customer phone is permanently suppressed — NEVER send outbound greeting or crash with 500
         return EvalConversationResponse(conversation_id=conv_id, messages=[])
 
@@ -191,6 +234,7 @@ async def create_eval_conversation(
             "ts_utc": now.isoformat(),
         }
     )
+    sess.repo.save_record_state(rec)
     return EvalConversationResponse(
         conversation_id=conv_id,
         messages=[EvalMessage(text=greeting)],

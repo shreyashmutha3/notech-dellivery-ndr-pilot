@@ -22,6 +22,7 @@ from backend.integrations.tms_client import (
     TMSClient,
 )
 from backend.pipeline.orchestrator import NDROrchestrator
+from backend.store.postgres_repository import PostgresPilotRepository
 from backend.store.repository import PilotRepository
 from backend.store.sqlite_repository import SQLitePilotRepository
 
@@ -31,8 +32,14 @@ class PilotRuntime:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        if settings.db_backend == "sqlite":
-            self.repo: PilotRepository = SQLitePilotRepository(db_path=settings.sqlite_db_path)
+        self.cipher = OutboxCipher(settings.outbox_encryption_key)
+        if settings.db_backend == "postgres" and settings.database_url:
+            self.repo: PilotRepository = PostgresPilotRepository(
+                database_url=settings.database_url,
+                cipher=self.cipher,
+            )
+        elif settings.db_backend == "sqlite":
+            self.repo = SQLitePilotRepository(db_path=settings.sqlite_db_path)
         else:
             self.repo = PilotRepository()
 
@@ -57,12 +64,15 @@ class PilotRuntime:
             transport=transport,
             rate_limiter=rate_limiter,
             outbox_store=self.repo,
-            outbox_cipher=OutboxCipher(settings.outbox_encryption_key),
+            outbox_cipher=self.cipher,
             max_retries=settings.tms_max_retries,
             base_backoff_seconds=settings.tms_base_backoff_seconds,
         )
         self.orchestrator = NDROrchestrator(repository=self.repo, tms_client=self.tms_client)
-        self.eval_manager = routes_eval.EvalSessionManager(settings=settings)
+        self.eval_manager = routes_eval.EvalSessionManager(
+            settings=settings,
+            shared_repo=self.repo if getattr(self.repo, "backend_name", "") == "postgres" else None,
+        )
         self.poller = NDRPoller(
             tms_client=self.tms_client,
             ingest_item=self.orchestrator.ingest_polled_item,

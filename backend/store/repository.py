@@ -134,3 +134,25 @@ class PilotRepository:
     def list_pending_outbox(self) -> list[OutboxEntry]:
         with self._audit_lock:
             return [e for e in self._outbox_records.values() if e.status == "PENDING"]
+
+    # Optional persistent hooks (overridden by PostgresPilotRepository)
+    def save_vault_entry(self, token: str, data: dict[str, str]) -> None:
+        return None
+
+    def save_record_state(self, rec: Any) -> None:
+        return None
+
+    def save_eval_conversation(
+        self,
+        *,
+        conversation_id: str,
+        key_hash: str,
+        ndr_id: str,
+        awb: str,
+        base_url: str,
+        api_key: str | None = None,
+    ) -> None:
+        return None
+
+    def get_eval_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        return None

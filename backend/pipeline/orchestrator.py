@@ -14,6 +14,7 @@ from backend.domain.playbooks import (
     format_action_completed,
     format_action_confirmation,
     format_clarify,
+    format_human_handoff,
     format_pincode_rejected,
     format_schedule_rejected,
 )
@@ -21,8 +22,11 @@ from backend.integrations.tms_client import MockTMSTransport, TMSClient
 from backend.pipeline.guardrails import (
     check_outbound_for_banned_promises,
     evaluate_guardrails,
+    is_abusive_message,
     is_explicit_confirmation,
+    is_opt_out_message,
     parse_customer_intent,
+    valid_reattempt_dates,
     validate_pincode,
     validate_reattempt_date,
 )
@@ -51,6 +55,10 @@ class NDROrchestrator:
         assert event is not None
         rec, is_new = self.repo.state_machine.upsert_event(event)
         if is_new:
+            for tok in (event.customer_token, event.address_token):
+                if tok in self.repo.vault._store:
+                    self.repo.save_vault_entry(tok, self.repo.vault._store[tok])
+            self.repo.save_record_state(rec)
             self.repo.append_audit(
                 ndr_id=event.ndr_id,
                 event_type="INGESTED",
@@ -87,8 +95,12 @@ class NDROrchestrator:
             self.repo.add_dlq(err)
             return {"quarantined": True, "is_new": False}
         assert event is not None
-        _, is_new = self.repo.state_machine.upsert_event(event)
+        rec, is_new = self.repo.state_machine.upsert_event(event)
         if is_new:
+            for tok in (event.customer_token, event.address_token):
+                if tok in self.repo.vault._store:
+                    self.repo.save_vault_entry(tok, self.repo.vault._store[tok])
+            self.repo.save_record_state(rec)
             self.repo.append_audit(
                 ndr_id=event.ndr_id,
                 event_type="INGESTED",
@@ -115,12 +127,17 @@ class NDROrchestrator:
     ) -> dict[str, Any]:
         # Serialize concurrent messages on the same shipment so duplicate confirmations write ONCE.
         async with self._get_conv_lock(ndr_id):
-            return await self._handle_reply_locked(
-                ndr_id=ndr_id,
-                message=message,
-                now_utc=now_utc,
-                verify_after_write=verify_after_write,
-            )
+            try:
+                return await self._handle_reply_locked(
+                    ndr_id=ndr_id,
+                    message=message,
+                    now_utc=now_utc,
+                    verify_after_write=verify_after_write,
+                )
+            finally:
+                rec = self.repo.state_machine.get(ndr_id)
+                if rec is not None:
+                    self.repo.save_record_state(rec)
 
     async def _handle_reply_locked(
         self,
@@ -157,13 +174,52 @@ class NDROrchestrator:
                 "tms_write": None,
             }
 
-        # After abuse/polite close, suppress ALL further automated messages and writes
-        if rec.state == NDRState.CLOSED_POLITELY:
+        # After abuse/polite close: keep reminders OFF permanently.
+        # - Explicit STOP still executes legal opt-out.
+        # - Another abusive message stays suppressed (no reply, no TMS write).
+        # - A real/substantive follow-up hands off to the Gurugram human desk (no TMS write).
+        if rec.state == NDRState.CLOSED_POLITELY and not is_opt_out_message(working_message):
+            if is_abusive_message(working_message):
+                return {
+                    "ndr_id": ndr_id,
+                    "decision": "ABUSE_SUPPRESSED",
+                    "state": rec.state.value,
+                    "reply": None,
+                    "tms_write": None,
+                }
+            rec.state = NDRState.ESCALATED_DESK
+            rec.owner_type = "HUMAN"
+            rec.owner_agent_id = "gurugram_desk"
+            rec.lock_version += 1
+            rec.pending_action = None
+            handoff_reply = format_human_handoff(rec.effective_language)
+            self.repo.append_audit(
+                ndr_id=ndr_id,
+                event_type="ESCALATED_TO_HUMAN",
+                actor="orchestrator",
+                lock_version=rec.lock_version,
+                details={
+                    "reason": "substantive_message_after_abuse",
+                    "reminders_suppressed": True,
+                    "write_back": False,
+                },
+            )
+            self.repo.telemetry.emit(
+                event="ndr.escalated_to_human",
+                ndr_id=ndr_id,
+                rescued=False,
+                cost_inr=rec.cost_inr,
+                resolution_seconds=0.0,
+                meta={"language": rec.effective_language, "reason": "post_abuse_followup"},
+            )
+            rec.transcript.append({"role": "ai", "text": handoff_reply, "ts_utc": now.isoformat()})
             return {
                 "ndr_id": ndr_id,
-                "decision": "ABUSE_SUPPRESSED",
+                "decision": "ESCALATED_TO_HUMAN",
                 "state": rec.state.value,
-                "reply": None,
+                "owner_type": rec.owner_type,
+                "owner_agent_id": rec.owner_agent_id,
+                "reply": handoff_reply,
                 "tms_write": None,
             }
 
@@ -336,6 +392,7 @@ class NDROrchestrator:
                     landmark=str(pending["landmark"]),
                     pincode=str(pending["pincode"]),
                 )
+                self.repo.save_vault_entry(addr_tok, self.repo.vault._store[addr_tok])
                 real_addr = self.repo.vault.rehydrate_address(addr_tok)
                 wire_payload = {
                     "line1": real_addr["line1"],
@@ -383,14 +440,16 @@ class NDROrchestrator:
             rec.pending_action = None
             rec.resolution_action = action
             rec.resolved_at = now.isoformat()
-            rec.state = (
-                NDRState.RESOLVED
-                if outbox.status in {"SUCCEEDED", "DEDUPED", "VERIFIED_AFTER_READ"}
-                else NDRState.ESCALATED_DESK
-            )
+            outbox_ok = outbox.status in {"SUCCEEDED", "DEDUPED", "VERIFIED_AFTER_READ"}
+            # Live TMS leaves status="NDR" and next_attempt=null after address_update or prepaid;
+            # keep conversation open (OUTBOUND_SENT) to collect a preferred delivery slot.
+            if outbox_ok and action in {"address_update", "prepaid"}:
+                rec.state = NDRState.OUTBOUND_SENT
+            else:
+                rec.state = NDRState.RESOLVED if outbox_ok else NDRState.ESCALATED_DESK
             attempted_dt = datetime.fromisoformat(rec.event.attempted_at_utc.replace("Z", "+00:00"))
             res_sec = max(0.0, (now - attempted_dt).total_seconds())
-            rescued = action in {"reattempt", "address_update", "prepaid"} and rec.state == NDRState.RESOLVED
+            rescued = action in {"reattempt", "address_update", "prepaid"} and outbox_ok
             self.repo.telemetry.emit(
                 event=f"ndr.{action}",
                 ndr_id=ndr_id,
@@ -406,6 +465,7 @@ class NDROrchestrator:
                 details=wire_payload,
                 city=rec.event.city,
                 payment_link=(outbox.response or {}).get("payment_link"),
+                valid_dates=valid_reattempt_dates(now),
             )
             rec.transcript.append(
                 {

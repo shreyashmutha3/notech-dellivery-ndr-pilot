@@ -138,7 +138,42 @@ def test_address_confirmation_shows_full_address_while_transcript_and_outbox_red
     assert "560038" not in audit_dump
 
 
-def test_post_abuse_suppresses_reminders_and_all_further_automated_messages() -> None:
+def test_address_and_prepaid_follow_up_for_slot_and_schedule_reattempt() -> None:
+    now = datetime(2026, 12, 14, 6, 0, tzinfo=timezone.utc)  # Monday IST
+    repo, transport, orch = _make_orch()
+
+    # Address fix -> asks for date/slot -> schedules delivery -> RESOLVED
+    raw = _seed_bytes(4)
+    ndr_id = json.loads(raw)["ndr_id"]
+    orch.ingest_raw_bytes(raw)
+    asyncio.run(orch.handle_reply(ndr_id=ndr_id, message="The address is wrong. Flat 402 Rose Tower, near Metro Gate 2, 560038", now_utc=now))
+    r_addr = asyncio.run(orch.handle_reply(ndr_id=ndr_id, message="Yes, correct", now_utc=now))
+    assert r_addr["state"] == "OUTBOUND_SENT"
+    assert "2026-12-14" in r_addr["reply"] and "morning" in r_addr["reply"].lower()
+    r_slot = asyncio.run(orch.handle_reply(ndr_id=ndr_id, message="Tomorrow afternoon", now_utc=now))
+    assert r_slot["decision"] == "ASK_EXPLICIT_CONFIRMATION"
+    r_done = asyncio.run(orch.handle_reply(ndr_id=ndr_id, message="Yes, correct", now_utc=now))
+    assert r_done["decision"] == "WRITE_EXECUTED"
+    assert r_done["state"] == "RESOLVED"
+    assert [m["mutation_type"] for m in transport.applied_mutations] == ["address_update", "reattempt"]
+
+    # Prepaid -> shares pending link + asks for date/slot -> schedules delivery -> RESOLVED
+    raw_p = _seed_bytes(5)
+    ndr_p = json.loads(raw_p)["ndr_id"]
+    orch.ingest_raw_bytes(raw_p)
+    asyncio.run(orch.handle_reply(ndr_id=ndr_p, message="Can I pay online instead?", now_utc=now))
+    r_pay = asyncio.run(orch.handle_reply(ndr_id=ndr_p, message="Yes, correct", now_utc=now))
+    assert r_pay["state"] == "OUTBOUND_SENT"
+    assert "https://pay.dellivery.example/" in r_pay["reply"]
+    assert "pending" in r_pay["reply"].lower()
+    assert "2026-12-14" in r_pay["reply"]
+    r_pslot = asyncio.run(orch.handle_reply(ndr_id=ndr_p, message="Tomorrow evening", now_utc=now))
+    assert r_pslot["decision"] == "ASK_EXPLICIT_CONFIRMATION"
+    r_pdone = asyncio.run(orch.handle_reply(ndr_id=ndr_p, message="Yes, correct", now_utc=now))
+    assert r_pdone["state"] == "RESOLVED"
+
+
+def test_post_abuse_keeps_reminders_off_and_hands_real_request_to_human() -> None:
     now = datetime(2026, 12, 14, 6, 0, tzinfo=timezone.utc)
     repo, transport, orch = _make_orch()
     raw = _seed_bytes(0)
@@ -151,15 +186,25 @@ def test_post_abuse_suppresses_reminders_and_all_further_automated_messages() ->
     assert r1["tms_write"] is None
     _assert_no_jargon(r1["reply"])
 
-    # Reminder must be permanently suppressed after abuse
+    # Reminder must stay permanently OFF after abuse
     assert repo.state_machine.send_reminder(ndr_id) is False
 
-    # Any follow-up message gets zero automated reply and zero TMS writes
+    # Repeated abuse stays silently suppressed
+    r_abuse = asyncio.run(orch.handle_reply(ndr_id=ndr_id, message="You idiots are fraud", now_utc=now))
+    assert r_abuse["decision"] == "ABUSE_SUPPRESSED"
+    assert r_abuse["reply"] is None
+    assert r_abuse["tms_write"] is None
+
+    # Real follow-up request hands off to Gurugram human desk (NO TMS write, reminders still OFF)
     r2 = asyncio.run(orch.handle_reply(ndr_id=ndr_id, message="Deliver tomorrow morning", now_utc=now))
-    assert r2["decision"] == "ABUSE_SUPPRESSED"
-    assert r2["reply"] is None
+    assert r2["decision"] == "ESCALATED_TO_HUMAN"
+    assert r2["state"] == "ESCALATED_DESK"
+    assert r2["owner_type"] == "HUMAN"
+    assert "Gurugram" in r2["reply"]
     assert r2["tms_write"] is None
     assert len(transport.applied_mutations) == 0
+    assert repo.state_machine.send_reminder(ndr_id) is False
+    _assert_no_jargon(r2["reply"])
 
 
 def test_concurrent_duplicate_confirmations_execute_exactly_one_tms_write() -> None:

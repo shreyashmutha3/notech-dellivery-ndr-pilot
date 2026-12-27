@@ -69,7 +69,12 @@ class NDRStateMachine:
             rec = self.records[ndr_id]
             if rec.opted_out or rec.owner_type != "AI":
                 return False
-            if rec.state in {NDRState.RESOLVED, NDRState.CLOSED_POLITELY, NDRState.OPTED_OUT}:
+            if rec.state in {
+                NDRState.RESOLVED,
+                NDRState.CLOSED_POLITELY,
+                NDRState.OPTED_OUT,
+                NDRState.ESCALATED_DESK,
+            }:
                 return False
             if rec.reminders_sent >= 1:
                 rec.state = NDRState.ESCALATED_DESK

@@ -27,7 +27,8 @@ class Settings:
     tms_paths: dict[str, str] = field(default_factory=dict)
 
     redis_url: str | None = None
-    db_backend: str = "sqlite"  # sqlite (zero-Docker default) | memory
+    database_url: str | None = None
+    db_backend: str = "sqlite"  # postgres (when DATABASE_URL set) | sqlite (zero-Docker local default) | memory
     sqlite_db_path: Path = BASE_DIR / "data" / "ndr_pilot.db"
     enable_background_poller: bool = True
     poll_interval_seconds: float = 5.0
@@ -78,6 +79,14 @@ class Settings:
             else _as_bool(os.getenv("ENABLE_BACKGROUND_POLLER"), default=True)
         )
         seed = seed_path or Path(os.getenv("NDR_SEED_PATH", str(BASE_DIR / "ndr_events.jsonl")))
+        database_url = os.getenv("DATABASE_URL", "").strip() or None
+        raw_db_backend = os.getenv("DB_BACKEND", "").strip().lower()
+        if raw_db_backend:
+            db_backend = raw_db_backend
+        elif database_url:
+            db_backend = "postgres"
+        else:
+            db_backend = "sqlite"
         return cls(
             tms_base_url=os.getenv("TMS_BASE_URL", "").strip(),
             tms_api_key=os.getenv("TMS_API_KEY", "").strip(),
@@ -87,7 +96,8 @@ class Settings:
             tms_max_retries=int(os.getenv("TMS_MAX_RETRIES", "4")),
             tms_paths=paths,
             redis_url=(os.getenv("REDIS_URL", "").strip() or None),
-            db_backend=os.getenv("DB_BACKEND", "sqlite").strip().lower(),
+            database_url=database_url,
+            db_backend=db_backend,
             sqlite_db_path=Path(os.getenv("SQLITE_DB_PATH", str(BASE_DIR / "data" / "ndr_pilot.db"))),
             enable_background_poller=poller_flag,
             poll_interval_seconds=float(os.getenv("POLL_INTERVAL_SECONDS", "5.0")),

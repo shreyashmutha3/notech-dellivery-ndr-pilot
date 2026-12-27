@@ -198,8 +198,10 @@ def format_action_completed(
     details: dict[str, Any],
     city: str = "",
     payment_link: str | None = None,
+    valid_dates: list[str] | None = None,
 ) -> str:
     amt = int(cod_amount_inr)
+    dates_str = ", ".join((valid_dates or [])[:3])
 
     if action == "reattempt":
         d = str(details.get("date") or details.get("target_date") or "")
@@ -215,37 +217,61 @@ def format_action_completed(
     if action == "address_update":
         full_addr = _format_full_address(details, city=city)
         if lang == "ta":
-            return f"உறுதியானது! உங்கள் டெலிவரி முகவரி {full_addr} என மாற்றப்பட்டுள்ளது."
+            base = f"உறுதியானது! உங்கள் டெலிவரி முகவரி {full_addr} என மாற்றப்பட்டுள்ளது."
+            if dates_str:
+                return f"{base} {dates_str} தேதிகளில் காலை, மதியம் அல்லது மாலை எப்போது அனுப்பலாம்?"
+            return base
         if lang == "hi":
-            return f"पक्का हो गया! आपका डिलीवरी पता अब {full_addr} कर दिया गया है।"
+            base = f"पक्का हो गया! आपका डिलीवरी पता अब {full_addr} कर दिया गया है।"
+            if dates_str:
+                return f"{base} अब {dates_str} में सुबह, दोपहर या शाम कब डिलीवरी करें?"
+            return base
         if lang == "hinglish":
-            return f"Confirm ho gaya! Aapka delivery address ab {full_addr} update ho gaya hai."
-        return f"All set! Your delivery address has been updated to: {full_addr}."
+            base = f"Confirm ho gaya! Aapka delivery address ab {full_addr} update ho gaya hai."
+            if dates_str:
+                return f"{base} Ab {dates_str} mein subah, dopahar ya shaam kab delivery bhejein?"
+            return base
+        base = f"All set! Your delivery address has been updated to: {full_addr}."
+        if dates_str:
+            return f"{base} Which date and time works for delivery on {dates_str} (morning, afternoon, or evening)?"
+        return base
 
     if action == "prepaid":
         if lang == "ta":
-            return (
+            base = (
                 f"நன்றி! ₹{amt} தொகைக்கான ஆன்லைன் கட்டண இணைப்பு: {payment_link} — கட்டணம் இன்னும் நிலுவையில் உள்ளது."
                 if payment_link
                 else f"நன்றி! ₹{amt} தொகைக்கான ஆன்லைன் கட்டண இணைப்பு உருவாக்கப்பட்டுள்ளது — கட்டணம் இன்னும் நிலுவையில் உள்ளது."
             )
+            if dates_str:
+                return f"{base} விருப்பமான டெலிவரி தேதி மற்றும் நேரத்தையும் ({dates_str}: காலை, மதியம், மாலை) தெரிவிக்கவும்."
+            return base
         if lang == "hi":
-            return (
+            base = (
                 f"धन्यवाद! ₹{amt} का ऑनलाइन भुगतान लिंक तैयार है: {payment_link} — भुगतान अभी लंबित है।"
                 if payment_link
                 else f"धन्यवाद! ₹{amt} का ऑनलाइन भुगतान लिंक तैयार है — भुगतान अभी लंबित है।"
             )
+            if dates_str:
+                return f"{base} कृपया अपनी पसंदीदा डिलीवरी तारीख और समय ({dates_str}: सुबह, दोपहर या शाम) भी बताएं।"
+            return base
         if lang == "hinglish":
-            return (
+            base = (
                 f"Shukriya! ₹{amt} ka online payment link ready hai: {payment_link} — payment abhi pending hai."
                 if payment_link
                 else f"Shukriya! ₹{amt} ka online payment link ready hai — payment abhi pending hai."
             )
-        return (
+            if dates_str:
+                return f"{base} Kripya pasandeeda delivery date aur samay ({dates_str}: subah, dopahar ya shaam) bhi batayein."
+            return base
+        base = (
             f"Done! Here is your online payment link for ₹{amt}: {payment_link}. Payment is currently pending."
             if payment_link
             else f"Done! Your online payment link for ₹{amt} has been created. Payment is currently pending."
         )
+        if dates_str:
+            return f"{base} Which date and time works for delivery on {dates_str} (morning, afternoon, or evening)?"
+        return base
 
     if action == "rto":
         if lang == "ta":
@@ -279,6 +305,16 @@ def format_schedule_rejected(target_date: str, valid_dates: list[str], lang: str
     if lang == "hinglish":
         return f"Maaf kijiye, {target_date} ko delivery available nahi hai. Kripya {dates_str} mein se koi date chunein."
     return f"Sorry, delivery is not available on {target_date}. Please pick one of these dates: {dates_str}."
+
+
+def format_human_handoff(lang: str) -> str:
+    if lang == "ta":
+        return "உங்கள் கோரிக்கையை குருகிராமில் உள்ள எங்கள் உதவி குழுவிடம் ஒப்படைத்துள்ளேன். அவர்கள் விரைவில் உங்களுக்கு உதவுவார்கள்."
+    if lang == "hi":
+        return "मैंने आपका अनुरोध हमारी गुरुग्राम सहायता टीम को भेज दिया है। वे शीघ्र ही आपकी सहायता करेंगे।"
+    if lang == "hinglish":
+        return "Maine aapka message hamari Gurugram support team ko de diya hai. Ve jald hi aapki madad karenge."
+    return "I've passed your message to our support team in Gurugram, and they will help you shortly."
 
 
 def format_clarify(lang: str) -> str:

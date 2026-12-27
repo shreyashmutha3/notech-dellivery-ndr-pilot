@@ -25,6 +25,8 @@ async def health(request: Request) -> dict[str, Any]:
         "rate_limiter": runtime.tms_client.rate_limiter.snapshot(),
         "circuit_breaker": runtime.tms_client.circuit_breaker.state,
         "transport": "mock" if isinstance(runtime.tms_client.transport, MockTMSTransport) else "http",
+        "at_rest_encryption": bool(runtime.cipher.configured),
+        "postgres_configured": bool(runtime.settings.database_url),
         "dnd_gate": evaluate_outbound_send_gate(
             datetime.now(timezone.utc),
             enabled=runtime.settings.dnd_quiet_hours_enabled,
